@@ -3,16 +3,27 @@
 실행: pip install -r requirements-dev.txt && pytest -q
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 import sys
 import tempfile
+import time
 
-os.environ.setdefault("RELAY_SHARED_KEY", "test-shared-key")
+os.environ.setdefault("RELAY_SHARED_KEY", "test-shared-key")  # 개별 키 미설정 시 공용 키 폴백 경로 검증용
 os.environ.setdefault("GOOGLE_CLIENT_ID", "test-client-id")
 os.environ.setdefault("ALLOWED_EMAILS", "boss@example.com")
 os.environ.setdefault("RATE_LIMIT_PER_MIN", "10000")
 os.environ["STATE_PATH"] = os.path.join(tempfile.mkdtemp(), "state.json")
 os.environ.pop("DATABASE_URL", None)  # 테스트는 파일 저장으로 고정
+# 호스트 환경변수가 테스트 인증 경로를 바꾸지 않도록 비운다(개별 키·세션 시크릿 테스트는 monkeypatch 사용).
+os.environ.pop("RELAY_AGENT_KEYS", None)
+os.environ.pop("SESSION_SECRET", None)
+for _agent in ("PICKLE", "MUSE", "CLICK", "BUTJJANG", "BIRD",
+               "ROK", "GEMINI", "CLAUDE", "GPT"):
+    os.environ.pop(f"RELAY_KEY_{_agent}", None)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -541,7 +552,7 @@ def test_pending_includes_recent_context(session_headers):
         ("web", "두 번째 안건입니다"),
     ]
     assert context[0]["name"] == "대표님"
-    assert context[1]["name"] == "뮤즈"
+    assert context[1]["name"] == "똑똑이"
     assert all(c["at"] for c in context)
 
 
@@ -601,7 +612,9 @@ def test_agent_message_requires_api_key():
 
 
 def test_agent_message_rejects_unknown_source_and_empty():
-    assert agent_message(source="web").status_code == 422
+    # source='web'은 Google 세션 전용이므로 API 키로는 403
+    assert agent_message(source="web").status_code == 403
+    assert agent_message(source="hacker").status_code == 422
     assert agent_message(message="   ").status_code == 422
 
 
@@ -745,7 +758,7 @@ def test_reply_to_quote_on_web_and_agent(session_headers, monkeypatch):
     assert result["reply_to"] == muse_item["id"]
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     quoted = [i for i in feed["items"] if i.get("reply_to") == muse_item["id"]]
-    assert quoted and quoted[0]["reply_quote"]["name"] == "뮤즈"
+    assert quoted and quoted[0]["reply_quote"]["name"] == "똑똑이"
     assert "답변입니다" in quoted[0]["reply_quote"]["text"]
     # 없는 원본은 404
     resp = client.post("/api/chat/send", headers=session_headers, json={
@@ -833,7 +846,9 @@ def test_guide_download_counter_public_and_persistent():
 def test_healthz_reports_version():
     body = client.get("/healthz").json()
     assert body["ok"] is True
-    assert body["version"].startswith("2026.12.13")
+    assert body["version"].startswith("2026.12.20")
+    assert body["session_secret"] in ("env", "ephemeral")
+    assert isinstance(body["agent_keys_configured"], list)
 # ---------------------------------------------------------------- 첨부 파일
 
 def upload(headers, name="photo.png", data=b"\x89PNG-fake", ctype="image/png"):
@@ -956,3 +971,240 @@ def test_interjection_adds_selected_and_mentioned_participants(session_headers):
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     active = next(m for m in feed["active_meetings"] if m["meeting_id"] == mid)
     assert active["participants"] == out["participants"]
+
+
+# ---------------------------------------------------------------- 보안 패치 (2026-12-20)
+
+def _sign_token(email: str, secret: bytes, ttl: int = 3600) -> str:
+    payload = {"email": email, "exp": int(time.time()) + ttl}
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    sig = hmac.new(secret, body.encode(), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+KEYS = {"pickle": "pk-pickle-key", "muse": "pk-muse-key", "click": "pk-click-key"}
+
+
+@pytest.fixture()
+def agent_keys(monkeypatch):
+    for source, key in KEYS.items():
+        monkeypatch.setenv(f"RELAY_KEY_{source.upper()}", key)
+    return {s: {"X-API-Key": k} for s, k in KEYS.items()}
+
+
+def pending_as(source, key):
+    resp = client.get(f"/api/chat/pending?source={source}",
+                      headers={"X-API-Key": key})
+    assert resp.status_code == 200, resp.text
+    return resp.json()["items"]
+
+
+def test_session_secret_does_not_fall_back_to_shared_key(monkeypatch):
+    monkeypatch.delenv("SESSION_SECRET", raising=False)
+    secret = main.session_secret()
+    # 공유 키를 세션 서명 키로 쓰지 않는다
+    assert secret != b"test-shared-key"
+    forged = _sign_token("boss@example.com", b"test-shared-key")
+    resp = client.get("/api/chat/feed",
+                      headers={"Authorization": f"Bearer {forged}"})
+    assert resp.status_code == 401
+    # 임시 키는 같은 프로세스에서 유지되어 정상 세션은 동작한다
+    assert main.session_secret() == secret
+    real = main.make_session_token("boss@example.com")
+    assert client.get("/api/chat/feed",
+                      headers={"Authorization": f"Bearer {real}"}).status_code == 200
+    assert client.get("/healthz").json()["session_secret"] == "ephemeral"
+
+
+def test_session_secret_env_blocks_shared_key_forgery(monkeypatch):
+    monkeypatch.setenv("SESSION_SECRET", "session-only-secret-123")
+    forged = _sign_token("boss@example.com", b"test-shared-key")
+    assert client.get("/api/chat/feed",
+                      headers={"Authorization": f"Bearer {forged}"}).status_code == 401
+    valid = main.make_session_token("boss@example.com")
+    assert client.get("/api/chat/feed",
+                      headers={"Authorization": f"Bearer {valid}"}).status_code == 200
+    assert client.get("/healthz").json()["session_secret"] == "env"
+
+
+def test_individual_key_pins_source_and_rejects_mismatch(session_headers, agent_keys):
+    send(session_headers, participants=["pickle", "muse"], meeting_turns=4)
+    # 자기 source는 200
+    assert client.get("/api/chat/signal?source=pickle",
+                      headers=agent_keys["pickle"]).status_code == 200
+    # 다른 비서 source를 요청하면 403
+    assert client.get("/api/chat/signal?source=muse",
+                      headers=agent_keys["pickle"]).status_code == 403
+    assert client.get("/api/chat/pending?source=muse",
+                      headers=agent_keys["pickle"]).status_code == 403
+    # 개별 키가 하나라도 설정되면 구 공용 키는 더 이상 통하지 않는다
+    assert client.get("/api/chat/pending?source=pickle",
+                      headers=API).status_code == 401
+    assert client.get("/api/chat/pending?source=pickle",
+                      headers={"X-API-Key": "wrong"}).status_code == 401
+
+
+def test_individual_key_reply_and_claim_owner_only(session_headers, agent_keys,
+                                                    monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    result = send(session_headers, participants=["pickle", "muse"])
+    mid = result["meeting_id"]
+    pickle_item = pending_as("pickle", KEYS["pickle"])[0]
+    muse_item = pending_as("muse", KEYS["muse"])[0]
+    # muse 키로 pickle 항목에 답하면 403
+    resp = client.post(
+        "/api/chat/reply", json={"id": pickle_item["id"], "reply": "사칭"},
+        headers={"X-API-Key": KEYS["muse"]})
+    assert resp.status_code == 403
+    # muse 키로 pickle source 손들기 403
+    resp = client.post(
+        "/api/chat/claim", json={"meeting_id": mid, "source": "pickle"},
+        headers={"X-API-Key": KEYS["muse"]})
+    assert resp.status_code == 403
+    # 자기 항목·자기 source는 200, 감사 기록이 항목에 남는다
+    resp = client.post(
+        "/api/chat/reply", json={"id": muse_item["id"], "reply": "똑똑이 의견"},
+        headers={"X-API-Key": KEYS["muse"]})
+    assert resp.status_code == 200, resp.text
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    replied = next(i for i in feed["items"] if i["id"] == muse_item["id"])
+    assert replied["auth"] == {"actor": "agent:muse", "via": "agent_key"}
+
+
+def test_individual_key_agent_message_and_conclusion(session_headers, agent_keys):
+    # 자기 source 주도 발언 200
+    resp = client.post(
+        "/api/chat/agent-message",
+        json={"source": "pickle", "message": "윙 왔습니다"},
+        headers={"X-API-Key": KEYS["pickle"]})
+    assert resp.status_code == 200, resp.text
+    # 남의 source 사칭 403
+    resp = client.post(
+        "/api/chat/agent-message",
+        json={"source": "muse", "message": "사칭"},
+        headers={"X-API-Key": KEYS["pickle"]})
+    assert resp.status_code == 403
+    # source=web 사칭 403
+    resp = client.post(
+        "/api/chat/agent-message",
+        json={"source": "web", "message": "대표님 사칭"},
+        headers={"X-API-Key": KEYS["pickle"]})
+    assert resp.status_code == 403
+    # conclusion: 남의 source 403, source 생략 시 키 소유자로 기록
+    resp = client.post(
+        "/api/chat/conclusion", json={"source": "muse", "decided": ["x"]},
+        headers={"X-API-Key": KEYS["pickle"]})
+    assert resp.status_code == 403
+    resp = client.post(
+        "/api/chat/conclusion", json={"decided": ["윙 결론"]},
+        headers={"X-API-Key": KEYS["pickle"]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["latest_conclusion"]["source"] == "pickle"
+    # 감사 로그에 인증 주체가 남는다
+    audit_resp = client.get("/api/chat/audit", headers=session_headers)
+    assert audit_resp.status_code == 200
+    audit = audit_resp.json()["audit"]
+    assert any(e["action"] == "agent_message" and e["actor"] == "agent:pickle"
+               for e in audit)
+    assert any(e["action"] == "conclusion" and e["actor"] == "agent:pickle"
+               for e in audit)
+
+
+def test_shared_key_cannot_spoof_web_source(session_headers):
+    # 구 공용 키 경로에서도 source=web은 403
+    assert client.post(
+        "/api/chat/agent-message", json={"source": "web", "message": "사칭"},
+        headers=API).status_code == 403
+    assert client.post(
+        "/api/chat/conclusion", json={"source": "web", "decided": ["x"]},
+        headers=API).status_code == 403
+    assert client.get("/api/chat/pending?source=web", headers=API).status_code == 403
+    assert client.post("/api/chat/claim",
+                       json={"meeting_id": "x", "source": "web"},
+                       headers=API).status_code == 403
+    # web 메시지는 Google 세션으로만 만들어진다
+    send(session_headers, message="대표님 지시", participants=["muse"],
+         meeting_turns=1)
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    web_items = [i for i in feed["items"] if i["source"] == "web"]
+    assert web_items
+    assert web_items[0]["auth"] == {"actor": "boss@example.com", "via": "session"}
+    assert client.post("/api/chat/send", json={"message": "x"}).status_code == 401
+
+
+def test_relay_agent_keys_json_supported(monkeypatch):
+    monkeypatch.setenv("RELAY_AGENT_KEYS", json.dumps(
+        {"bird": "json-bird-key", "butjjang": "json-but-key"}))
+    assert client.get("/api/chat/signal?source=bird",
+                      headers={"X-API-Key": "json-bird-key"}).status_code == 200
+    assert client.get("/api/chat/signal?source=pickle",
+                      headers={"X-API-Key": "json-bird-key"}).status_code == 403
+    assert client.get("/api/chat/signal?source=pickle",
+                      headers=API).status_code == 401
+    health = client.get("/healthz").json()
+    assert health["agent_keys_configured"] == ["bird", "butjjang"]
+    assert health["shared_key_fallback"] is False
+
+
+def test_upload_records_authenticated_actor(session_headers, agent_keys):
+    resp = upload({"X-API-Key": KEYS["pickle"]}, name="윙노트.txt",
+                  data=b"hello", ctype="text/plain")
+    assert resp.status_code == 200, resp.text
+    meta = resp.json()["attachment"]
+    row = main.attachments_store.meta(meta["id"])
+    assert row["uploaded_by"] == "agent:pickle"
+    audit = client.get("/api/chat/audit", headers=session_headers).json()["audit"]
+    assert audit[-1]["action"] == "upload" and audit[-1]["actor"] == "agent:pickle"
+    # 대표님 세션 업로드는 이메일로 기록
+    resp2 = upload(session_headers, name="대표님.txt", data=b"hi",
+                   ctype="text/plain")
+    assert resp2.status_code == 200, resp2.text
+    assert main.attachments_store.meta(
+        resp2.json()["attachment"]["id"])["uploaded_by"] == "boss@example.com"
+    audit = client.get("/api/chat/audit", headers=session_headers).json()["audit"]
+    assert audit[-1]["action"] == "upload"
+    assert audit[-1]["actor"] == "boss@example.com"
+    assert audit[-1]["via"] == "session"
+
+
+def test_audit_requires_login():
+    assert client.get("/api/chat/audit").status_code == 401
+
+
+# ---------------------------------------------------------------- 슬롯·표시명 정리 (5인)
+
+def test_default_participants_are_core_five(session_headers):
+    result = send(session_headers, message="기본 참가 확인")
+    assert result["delivered_to"] == list(main.CORE_AGENTS)
+    assert set(result["delivered_to"]) == {"pickle", "muse", "click", "butjjang", "bird"}
+    assert "rok" not in result["delivered_to"]
+
+
+def test_display_names_and_mentions_for_core_five():
+    assert main.NAMES["pickle"] == "윙"
+    assert main.NAMES["muse"] == "똑똑이"
+    assert main.NAMES["click"] == "플랜비"
+    assert main.NAMES["butjjang"] == "똑순이"
+    assert main.NAMES["bird"] == "버드"
+    assert main.find_mentions("@윙 @똑똑이 @플랜비 @똑순이 @버드 회의 시작") == list(main.CORE_AGENTS)
+    # 옛 호칭·옛 슬롯도 과거 메시지 호환으로 인식된다
+    legacy = set(main.find_mentions("@뮤즈 @피클 @클릭 @붓짱 @록비서"))
+    assert {"muse", "pickle", "click", "butjjang", "rok"} <= legacy
+    # @뮤즈2는 뮤즈(똑똑이)가 아니라 똑순이로만 잡힌다
+    assert main.find_mentions("@뮤즈2") == ["butjjang"]
+
+
+def test_legacy_rok_data_still_readable(session_headers):
+    # 기존 저장 데이터 호환: 옛 source 'rok' 항목이 있어도 피드·맥락이 깨지지 않는다
+    old = main.new_item(message="", source="rok", status="done",
+                        reply="옛 록비서 발언", replied_at=main.now_iso())
+    main.store.state["items"].append(old)
+    main.store.save()
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    assert any(i["source"] == "rok" for i in feed["items"])
+    send(session_headers, participants=["muse"], meeting_turns=1)
+    ctx = client.get("/api/chat/pending?source=muse", headers=API).json()["context"]
+    assert any(c["source"] == "rok" and c["name"] == "록비서" for c in ctx)
+    # 옛 슬롯도 API 호환으로 요청은 여전히 가능
+    result = send(session_headers, target="rok", meeting_turns=1)
+    assert result["delivered_to"] == ["rok"]

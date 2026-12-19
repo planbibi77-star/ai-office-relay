@@ -7,13 +7,25 @@ services:
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /healthz
     envVars:
-      - key: RELAY_SHARED_KEY
+      - key: SESSION_SECRET
         sync: false
       - key: GOOGLE_CLIENT_ID
         sync: false
       - key: ALLOWED_EMAILS
         sync: false
       - key: ALLOWED_ORIGINS
+        sync: false
+      - key: RELAY_KEY_PICKLE
+        sync: false
+      - key: RELAY_KEY_MUSE
+        sync: false
+      - key: RELAY_KEY_CLICK
+        sync: false
+      - key: RELAY_KEY_BUTJJANG
+        sync: false
+      - key: RELAY_KEY_BIRD
+        sync: false
+      - key: RELAY_SHARED_KEY
         sync: false
       - key: DATABASE_URL
         sync: false

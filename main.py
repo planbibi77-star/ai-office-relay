@@ -1,19 +1,28 @@
 """AI 비서실 릴레이 서버.
 
-대표님(web)과 비서 9명(muse, pickle, rok, click, butjjang, bird, gemini, claude, gpt)이 한 방에서 대화하는 중계 서버.
+대표님(web)과 비서 5인 체제(pickle=윙, muse=똑똑이, click=플랜비, butjjang=똑순이, bird=버드)이
+한 방에서 대화하는 중계 서버. 과거 슬롯(rok, gemini, claude, gpt)은 기존 저장 데이터·옛 메시지
+표시 호환용으로만 남겨 두고 기본 참가·UI 노출에서 제외한다.
 회의 방식은 자유 토론(free, 기본)과 순서제(round)를 지원한다.
 자유 토론: 지시가 선택된 비서 전원에게 전달되고, 각 비서는 답하거나
-패스할 수 있다. 지목(@뮤즈 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
+패스할 수 있다. 지목(@똑똑이 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
 
-- 에이전트 API(signal/pending/reply/claim/agent-feed/agent-message/conclusion): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
+- 에이전트 API(signal/pending/reply/claim/agent-feed/agent-message/conclusion): X-API-Key 헤더 인증
+  · 비서별 개별 키(RELAY_KEY_PICKLE/RELAY_KEY_MUSE/... 또는 RELAY_AGENT_KEYS JSON)를 우선한다.
+    개별 키로 인증되면 서버가 키 소유자(source)를 확정하고 요청의 source가 다르면 403.
+  · 개별 키가 하나도 없을 때만 구 공용 키(RELAY_SHARED_KEY)를 허용한다(마이그레이션 호환).
+  · source='web'은 Google 로그인 세션 전용이다. API 키로는 403.
   conclusion은 회의 결론 카드(결정된 것/보류된 것/담당자/승인 필요 여부) 기록용.
   pending 응답에는 최근 대화 맥락(context, 최근 20개)이 함께 실린다.
   agent-message는 pending 없이 비서가 먼저 발언할 때 쓴다(대표님 초대 인사 등).
 - 대시보드 API(send/feed/ack/extend/end/clear/summarize): Google 로그인 후 발급된 세션 토큰 인증
+  세션 서명 키는 SESSION_SECRET 전용이다(RELAY_SHARED_KEY 폴백 금지).
 - 첨부 파일(upload/attachment): 사진 10MB·영상 50MB·일반 파일 20MB 상한.
   원본은 Neon Postgres attachments 테이블(bytea)에 영구 저장하고,
   대표님 세션·비서 API 키·첨부별 서명 토큰 중 하나로만 서빙한다.
   Render 디스크에는 저장하지 않는다(재배포 시 유실).
+- 모든 메시지·발언·업로드·안건 변경은 인증 주체(대표님 이메일/비서 키 소유자)를
+  감사 로그(state['audit'], 최근 500건 + 표준출력)로 남긴다.
 - 상태 저장: DATABASE_URL 있으면 Neon Postgres(영구), 없으면 JSON 파일 폴백
 - 비밀값은 전부 환경변수. 코드·채팅에 평문 금지.
 """
@@ -24,6 +33,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -38,10 +48,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, model_validator
 
-AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt")
-NAMES = {"web": "대표님", "muse": "뮤즈", "pickle": "피클", "rok": "록비서",
-         "click": "클릭", "butjjang": "붓짱", "bird": "버드", "gemini": "제미나이",
-         "claude": "클로드", "gpt": "챗지피티"}
+# 현재 5인 체제(기본 참가·UI 노출 순서).
+CORE_AGENTS = ("pickle", "muse", "click", "butjjang", "bird")
+# 과거 슬롯: 기존 저장 데이터·옛 메시지 표시 호환용으로만 유지한다(기본 참가·UI 비노출).
+LEGACY_AGENTS = ("rok", "gemini", "claude", "gpt")
+AGENTS = CORE_AGENTS + LEGACY_AGENTS
+AgentId = Literal["pickle", "muse", "click", "butjjang", "bird",
+                  "rok", "gemini", "claude", "gpt"]
+NAMES = {
+    "web": "대표님",
+    "pickle": "윙", "muse": "똑똑이", "click": "플랜비",
+    "butjjang": "똑순이", "bird": "버드",
+    # 구 슬롯 표시명(과거 기록 렌더링 호환)
+    "rok": "록비서", "gemini": "제미나이", "claude": "클로드", "gpt": "챗지피티",
+}
 MAX_TURNS = 30
 DEFAULT_TURNS = {"free": 12, "round": 8}
 MAX_ITEMS = 1000
@@ -54,16 +74,18 @@ ATTACHMENT_LIMITS = {"image": 10 * MB, "video": 50 * MB, "file": 20 * MB}
 ATTACHMENT_TOTAL_LIMIT = 400 * MB  # 전체 첨부 합계 상한
 MAX_ATTACHMENTS_PER_MESSAGE = 10
 
+# 현재 표시명 + 옛 별칭(과거 메시지·다른 비서의 호칭 호환)을 함께 인식한다.
+# 한국어 이름 뒤 \b는 조사가 붙으면 경계가 잡히지 않아 영문·숫자만 제외하는 lookahead를 쓴다.
 MENTION_PATTERNS = {
-    "muse": re.compile(r"@(뮤즈|muse)\b", re.IGNORECASE),
-    "pickle": re.compile(r"@(피클|pickle)\b", re.IGNORECASE),
-    "rok": re.compile(r"@(록비서|rok)\b", re.IGNORECASE),
-    "click": re.compile(r"@(클릭|click)\b", re.IGNORECASE),
-    "butjjang": re.compile(r"@(붓짱|butjjang)\b", re.IGNORECASE),
-    "bird": re.compile(r"@(버드|bird)\b", re.IGNORECASE),
-    "gemini": re.compile(r"@(제미나이|gemini)\b", re.IGNORECASE),
-    "claude": re.compile(r"@(클로드|claude)\b", re.IGNORECASE),
-    "gpt": re.compile(r"@(챗지피티|gpt|chatgpt)\b", re.IGNORECASE),
+    "pickle": re.compile(r"@(윙|피클|pickle)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "muse": re.compile(r"@(똑똑이|뮤즈|muse)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "click": re.compile(r"@(플랜비|플랜b|클릭|click)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "butjjang": re.compile(r"@(똑순이|뮤즈2|붓짱|butjjang)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "bird": re.compile(r"@(버드|bird)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "rok": re.compile(r"@(록비서|rok)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "gemini": re.compile(r"@(제미나이|gemini)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "claude": re.compile(r"@(클로드|claude)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "gpt": re.compile(r"@(챗지피티|gpt|chatgpt)(?![A-Za-z0-9_])", re.IGNORECASE),
 }
 
 
@@ -79,9 +101,30 @@ def allowed_emails() -> set[str]:
     return {e.strip().lower() for e in env("ALLOWED_EMAILS").split(",") if e.strip()}
 
 
+_EPHEMERAL_SESSION_SECRET: Optional[bytes] = None
+
+
 def session_secret() -> bytes:
-    secret = env("SESSION_SECRET") or env("RELAY_SHARED_KEY")
-    return secret.encode()
+    """대표님 웹 세션·첨부 토큰 서명 키. SESSION_SECRET 전용.
+
+    RELAY_SHARED_KEY(에이전트 키)로 폴백하지 않는다 — 공유 키를 아는 쪽이
+    대표님 Bearer 세션 토큰을 위조할 수 있었던 경로를 차단한다.
+    SESSION_SECRET이 없으면 프로세스마다 임의의 임시 키를 1회 생성해 서명한다
+    (재시작 시 기존 세션·첨부 링크는 무효화되지만 위조는 불가능).
+    """
+    global _EPHEMERAL_SESSION_SECRET
+    secret = env("SESSION_SECRET")
+    if secret:
+        return secret.encode()
+    if _EPHEMERAL_SESSION_SECRET is None:
+        _EPHEMERAL_SESSION_SECRET = secrets.token_bytes(48)
+        print("[경고] SESSION_SECRET이 설정되지 않아 임시 세션 시크릿을 생성했습니다. "
+              "Render 환경변수에 SESSION_SECRET을 설정하세요.")
+    return _EPHEMERAL_SESSION_SECRET
+
+
+def session_secret_source() -> str:
+    return "env" if env("SESSION_SECRET") else "ephemeral"
 
 
 def now_iso() -> str:
@@ -93,7 +136,7 @@ def now_iso() -> str:
 def _empty_state() -> dict:
     return {"items": [], "meetings": {}, "agendas": [],
             "cleared_before_seq": 0, "cleared_at": None, "next_seq": 1,
-            "guide_downloads": {"total": 0, "days": {}}}
+            "guide_downloads": {"total": 0, "days": {}}, "audit": []}
 
 
 def _ensure_state(state: dict) -> dict:
@@ -103,6 +146,8 @@ def _ensure_state(state: dict) -> dict:
     state.setdefault("agendas", [])
     state.setdefault("cleared_before_seq", 0)
     state.setdefault("cleared_at", None)
+    if not isinstance(state.get("audit"), list):
+        state["audit"] = []
     # 설치 가이드 PDF 다운로드 카운터(공개 집계). 기존 저장 데이터에는 없을 수 있다.
     downloads = state.setdefault("guide_downloads", {"total": 0, "days": {}})
     if not isinstance(downloads, dict):
@@ -221,6 +266,36 @@ def make_store():
 
 
 store = make_store()
+
+# ---------------------------------------------------------------- 감사 로그
+
+AUDIT_LIMIT = 500
+
+
+def audit_event(actor: str, via: str, action: str, **detail) -> dict:
+    """인증 주체 감사 로그. state['audit']에 최근 500건 보관 + 서버 로그 출력."""
+    entry = {"at": now_iso(), "actor": actor, "via": via, "action": action}
+    entry.update({k: v for k, v in detail.items() if v is not None})
+    log = store.state.get("audit")
+    if not isinstance(log, list):
+        log = store.state["audit"] = []
+    log.append(entry)
+    if len(log) > AUDIT_LIMIT:
+        del log[:-AUDIT_LIMIT]
+    try:
+        print("[audit]", json.dumps(entry, ensure_ascii=False))
+    except (TypeError, ValueError):
+        pass
+    return entry
+
+
+def actor_via(actor: str) -> str:
+    """require_session_or_api_key 반환값에서 인증 방식을 구분."""
+    if actor == "shared":
+        return "shared_key"
+    if actor.startswith("agent:"):
+        return "agent_key"
+    return "session"
 
 # ---------------------------------------------------------------- 첨부 저장
 
@@ -445,10 +520,106 @@ def rate_limit(request: Request) -> None:
 
 # ---------------------------------------------------------------- 인증
 
-def require_api_key(x_api_key: str = Header(default="")) -> None:
-    expected = env("RELAY_SHARED_KEY")
-    if not expected or not hmac.compare_digest(x_api_key, expected):
+
+def agent_keys() -> dict[str, str]:
+    """비서별 개별 API 키.
+
+    RELAY_AGENT_KEYS(JSON: {"pickle": "...", ...}) 또는
+    RELAY_KEY_<SOURCE>(예: RELAY_KEY_PICKLE) 환경변수에서 읽는다.
+    """
+    keys: dict[str, str] = {}
+    raw = env("RELAY_AGENT_KEYS")
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                for source, key in data.items():
+                    source_id = str(source).strip().lower()
+                    key_value = str(key or "").strip()
+                    if source_id in AGENTS and key_value:
+                        keys[source_id] = key_value
+            else:
+                print("[경고] RELAY_AGENT_KEYS는 JSON 객체여야 합니다")
+        except (json.JSONDecodeError, TypeError):
+            print("[경고] RELAY_AGENT_KEYS JSON 파싱 실패")
+    for agent in AGENTS:
+        value = env(f"RELAY_KEY_{agent.upper()}")
+        if value:
+            keys[agent] = value
+    return keys
+
+
+def shared_key_enabled(keys: Optional[dict[str, str]] = None) -> bool:
+    """개별 키가 하나도 설정되지 않았을 때만 구 공용 키 폴백을 허용한다."""
+    keys = agent_keys() if keys is None else keys
+    return not keys and bool(env("RELAY_SHARED_KEY"))
+
+
+def resolve_api_key(x_api_key: str) -> Optional[str]:
+    """X-API-Key 확인 → 키 소유자(source).
+
+    개별 키면 해당 비서 source, 개별 키가 하나도 없을 때만 구 공용 키를 'shared'로
+    돌려준다. 일치하는 키가 없으면 None.
+    """
+    if not x_api_key:
+        return None
+    keys = agent_keys()
+    for source, key in keys.items():
+        if hmac.compare_digest(x_api_key, key):
+            return source
+    if not keys:
+        shared = env("RELAY_SHARED_KEY")
+        if shared and hmac.compare_digest(x_api_key, shared):
+            return "shared"
+    return None
+
+
+class ApiIdentity:
+    """require_api_key 반환값."""
+
+    __slots__ = ("owner",)
+
+    def __init__(self, owner: str):
+        self.owner = owner  # 개별 키 소유자 source 또는 'shared'
+
+    @property
+    def is_shared(self) -> bool:
+        return self.owner == "shared"
+
+    def actor(self, source: str = "") -> tuple[str, str]:
+        if self.is_shared:
+            return (f"shared:{source}" if source else "shared"), "shared_key"
+        return f"agent:{self.owner}", "agent_key"
+
+
+def require_api_key(x_api_key: str = Header(default="")) -> ApiIdentity:
+    owner = resolve_api_key(x_api_key)
+    if owner is None:
         raise HTTPException(status_code=401, detail="API 키 인증 실패")
+    return ApiIdentity(owner)
+
+
+def check_agent_source(source: str) -> str:
+    """비서 source 값 검증. source='web'은 Google 세션 전용이라 API 키로는 403."""
+    value = (source or "").strip().lower()
+    if value == "web":
+        raise HTTPException(
+            status_code=403,
+            detail="source=web은 대표님 Google 로그인 세션 전용입니다")
+    if value not in AGENTS:
+        raise HTTPException(status_code=422,
+                            detail=f"알 수 없는 비서 source: {source}")
+    return value
+
+
+def ensure_key_owner(identity: ApiIdentity, source: str) -> str:
+    """개별 키 인증이면 요청 source가 키 소유자와 같아야 한다(다르면 403)."""
+    source = check_agent_source(source)
+    if not identity.is_shared and source != identity.owner:
+        raise HTTPException(
+            status_code=403,
+            detail="API 키 소유자와 source가 일치하지 않습니다")
+    return source
 
 
 def make_session_token(email: str) -> str:
@@ -484,9 +655,11 @@ def require_session_or_api_key(
     authorization: str = Header(default=""),
     x_api_key: str = Header(default=""),
 ) -> str:
-    expected = env("RELAY_SHARED_KEY")
-    if expected and x_api_key and hmac.compare_digest(x_api_key, expected):
-        return "agent"
+    """대표님 세션이면 이메일, 비서 키면 'agent:<source>' 또는 'shared'."""
+    if x_api_key:
+        owner = resolve_api_key(x_api_key)
+        if owner is not None:
+            return "shared" if owner == "shared" else f"agent:{owner}"
     return require_session(authorization)
 
 
@@ -511,13 +684,14 @@ class SendIn(BaseModel):
     message: str = Field(default="", max_length=8000)
     attachments: list[str] = Field(default_factory=list,
                                    max_length=MAX_ATTACHMENTS_PER_MESSAGE)
-    participants: list[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]] = Field(
-        default=["muse", "pickle", "rok"], min_length=1
+    # 기본 참가: 현재 5인 체제. 구 슬롯은 호환을 위해 지정은 가능하다.
+    participants: list[AgentId] = Field(
+        default_factory=lambda: list(CORE_AGENTS), min_length=1
     )
     # free: 자유 토론(발언 수 상한), round: 순서제(턴 수)
     mode: Literal["free", "round"] = "free"
     meeting_turns: Optional[int] = Field(default=None, ge=1, le=MAX_TURNS)
-    target: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]] = None
+    target: Optional[AgentId] = None
     # 진행 중 회의에 대표님이 끼어들 때 기존 meeting_id 지정
     meeting_id: Optional[str] = None
     # 말풍선 답글: 원본 메시지 id
@@ -564,7 +738,8 @@ class ClaimIn(BaseModel):
     # meeting_id 또는 item_id 중 하나로 회의 특정
     meeting_id: Optional[str] = None
     item_id: Optional[str] = None
-    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]
+    # 엔드포인트에서 검증: source='web'은 403, 모르는 이름은 422, 키 소유자 불일치는 403
+    source: str
 
 
 class AckIn(BaseModel):
@@ -574,7 +749,8 @@ class AckIn(BaseModel):
 class ConclusionIn(BaseModel):
     """회의 결론 카드. 회의 종료 시 담당 비서가 1장 고정한다."""
     meeting_id: Optional[str] = None
-    source: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]] = None
+    # 엔드포인트에서 검증: 생략하면 키 소유자(또는 구 공용 키면 muse)
+    source: Optional[str] = None
     decided: list[str] = Field(default_factory=list, max_length=50)
     held: list[str] = Field(default_factory=list, max_length=50)
     owners: dict[str, str] = Field(default_factory=dict)
@@ -582,7 +758,8 @@ class ConclusionIn(BaseModel):
 
 
 class AgentMessageIn(BaseModel):
-    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]
+    # 엔드포인트에서 검증: source='web'은 403, 모르는 이름은 422, 키 소유자 불일치는 403
+    source: str
     message: str = Field(default="", max_length=16000)
     reply_to: Optional[str] = None
     attachments: list[str] = Field(default_factory=list,
@@ -641,6 +818,7 @@ def new_item(**kwargs) -> dict:
         "reply_quote": None,
         "agenda_id": None,
         "attachments": [],
+        "auth": None,  # {"actor": ..., "via": ...} 인증 주체 감사 기록
     }
     item.update(kwargs)
     return item
@@ -822,12 +1000,16 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.13-mid-join"
+APP_VERSION = "2026.12.20-security"
 
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True, "storage": store.backend, "version": APP_VERSION}
+    keys = agent_keys()
+    return {"ok": True, "storage": store.backend, "version": APP_VERSION,
+            "session_secret": session_secret_source(),
+            "agent_keys_configured": sorted(keys.keys()),
+            "shared_key_fallback": shared_key_enabled(keys)}
 
 
 # ---------------------------------------------------------------- 공개 카운터
@@ -910,19 +1092,21 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                                        + added_participants)
             mentioned = [a for a in find_mentions(body.message)
                          if a in meeting["participants"]]
-            store.state["items"].append(
-                new_item(
-                    message=message, source="web", status="done", acked=True,
-                    mode=meeting.get("mode", "free"), mentioned=mentioned,
-                    meeting_id=meeting["meeting_id"], topic=meeting["topic"],
-                    meeting_turns=meeting["meeting_turns"],
-                    participants=meeting["participants"],
-                    target=meeting.get("target"),
-                    reply_to=reply_to, reply_quote=reply_quote,
-                    agenda_id=meeting.get("agenda_id"),
-                    attachments=attached,
-                )
+            web_item = new_item(
+                message=message, source="web", status="done", acked=True,
+                mode=meeting.get("mode", "free"), mentioned=mentioned,
+                meeting_id=meeting["meeting_id"], topic=meeting["topic"],
+                meeting_turns=meeting["meeting_turns"],
+                participants=meeting["participants"],
+                target=meeting.get("target"),
+                reply_to=reply_to, reply_quote=reply_quote,
+                agenda_id=meeting.get("agenda_id"),
+                attachments=attached,
+                auth={"actor": email, "via": "session"},
             )
+            store.state["items"].append(web_item)
+            audit_event(email, "session", "send", item_id=web_item["id"],
+                        meeting_id=meeting["meeting_id"], interjected=True)
             meeting["ended"] = False
             set_agenda_status(find_agenda(meeting.get("agenda_id")), "active",
                               meeting["meeting_id"])
@@ -975,18 +1159,21 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
         }
         set_agenda_status(agenda, "active", meeting_id)
         store.state["meetings"][meeting_id] = meeting
-        store.state["items"].append(
-            new_item(
-                message=message, source="web", status="done", acked=True,
-                mode=body.mode, mentioned=mentioned,
-                meeting_id=meeting_id, topic=message,
-                meeting_turns=turns, participants=participants,
-                target=body.target,
-                reply_to=reply_to, reply_quote=reply_quote,
-                agenda_id=agenda["id"] if agenda else None,
-                attachments=attached,
-            )
+        web_item = new_item(
+            message=message, source="web", status="done", acked=True,
+            mode=body.mode, mentioned=mentioned,
+            meeting_id=meeting_id, topic=message,
+            meeting_turns=turns, participants=participants,
+            target=body.target,
+            reply_to=reply_to, reply_quote=reply_quote,
+            agenda_id=agenda["id"] if agenda else None,
+            attachments=attached,
+            auth={"actor": email, "via": "session"},
         )
+        store.state["items"].append(web_item)
+        audit_event(email, "session", "send", item_id=web_item["id"],
+                    meeting_id=meeting_id, participants=participants,
+                    mode=body.mode)
         if body.mode == "free":
             agenda_line = f"\n[안건] {agenda['title']}" if agenda else ""
             created = queue_free(
@@ -1021,8 +1208,9 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             "agenda_id": agenda["id"] if agenda else None}
 
 
-@app.get("/api/chat/signal", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]):
+@app.get("/api/chat/signal", dependencies=[Depends(rate_limit)])
+def chat_signal(source: str, identity: ApiIdentity = Depends(require_api_key)):
+    source = ensure_key_owner(identity, source)
     count = sum(
         1
         for i in store.state["items"]
@@ -1072,8 +1260,9 @@ def recent_context(limit: int = CONTEXT_LIMIT) -> list[dict]:
     return messages[-limit:]
 
 
-@app.get("/api/chat/pending", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]):
+@app.get("/api/chat/pending", dependencies=[Depends(rate_limit)])
+def chat_pending(source: str, identity: ApiIdentity = Depends(require_api_key)):
+    source = ensure_key_owner(identity, source)
     items = [
         i
         for i in store.state["items"]
@@ -1084,9 +1273,11 @@ def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "
     return {"items": items, "context": recent_context()}
 
 
-@app.post("/api/chat/claim", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_claim(body: ClaimIn):
+@app.post("/api/chat/claim", dependencies=[Depends(rate_limit)])
+def chat_claim(body: ClaimIn, identity: ApiIdentity = Depends(require_api_key)):
     """발언권 신청(손들기). 먼저 신청한 순서대로 큐 형성."""
+    source = ensure_key_owner(identity, body.source)
+    actor, via = identity.actor(source)
     with store.lock:
         meeting = None
         if body.meeting_id:
@@ -1102,15 +1293,17 @@ def chat_claim(body: ClaimIn):
             raise HTTPException(status_code=422, detail="순서제 회의에서는 손들기가 없습니다")
         if meeting["ended"]:
             raise HTTPException(status_code=409, detail="이미 종료된 회의입니다")
-        if body.source not in meeting["participants"]:
+        if source not in meeting["participants"]:
             raise HTTPException(status_code=403, detail="참가 비서가 아닙니다")
         queue = meeting.setdefault("claim_queue", [])
-        if body.source not in queue:
-            queue.append(body.source)
+        if source not in queue:
+            queue.append(source)
         meeting["last_activity"] = time.time()
+        audit_event(actor, via, "claim", meeting_id=meeting["meeting_id"],
+                    source=source)
         store.save()
         return {"ok": True, "claim_queue": list(queue),
-                "position": queue.index(body.source) + 1}
+                "position": queue.index(source) + 1}
 
 
 def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
@@ -1200,14 +1393,21 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
             "meeting_ended": meeting["ended"]}
 
 
-@app.post("/api/chat/reply", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_reply(body: ReplyIn):
+@app.post("/api/chat/reply", dependencies=[Depends(rate_limit)])
+def chat_reply(body: ReplyIn, identity: ApiIdentity = Depends(require_api_key)):
     with store.lock:
         item = next((i for i in store.state["items"] if i["id"] == body.id), None)
         if item is None:
             raise HTTPException(status_code=404, detail="항목을 찾을 수 없음")
+        item_source = ensure_key_owner(identity, item["source"])
+        actor, via = identity.actor(item_source)
         if item["status"] == "done":
             return {"ok": True, "duplicate": True, "next_turn_id": None}
+        item["auth"] = {"actor": actor, "via": via}
+        audit_event(actor, via, "reply", item_id=item["id"],
+                    meeting_id=item.get("meeting_id"), source=item_source,
+                    passed=bool(body.pass_),
+                    attachments=len(body.attachments) or None)
 
         if body.reply_to:
             item["reply_to"], item["reply_quote"] = resolve_reply(body.reply_to)
@@ -1402,9 +1602,8 @@ def chat_feed(email: str = Depends(require_session)):
     return feed_payload()
 
 
-@app.get("/api/chat/agent-feed",
-         dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_agent_feed():
+@app.get("/api/chat/agent-feed", dependencies=[Depends(rate_limit)])
+def chat_agent_feed(identity: ApiIdentity = Depends(require_api_key)):
     """에이전트용 피드. 화면에서 숨긴 원본까지 포함한다(아카이브용)."""
     return feed_payload(agent=True)
 
@@ -1430,9 +1629,9 @@ def check_agent_message_rate(source: str) -> None:
         bucket.append(now)
 
 
-@app.post("/api/chat/agent-message",
-          dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_agent_message(body: AgentMessageIn):
+@app.post("/api/chat/agent-message", dependencies=[Depends(rate_limit)])
+def chat_agent_message(body: AgentMessageIn,
+                       identity: ApiIdentity = Depends(require_api_key)):
     """비서 주도 발언. pending이 없어도 먼저 말을 걸 수 있다.
 
     대표님이 방에서 "대화에 참여해"라고 초대하셨을 때 참여 인사를 남기는 용도.
@@ -1440,33 +1639,36 @@ def chat_agent_message(body: AgentMessageIn):
     올리고, 없으면 단독 발언으로 기록한다. 피드에는 기존 reply 말풍선과
     같은 형태로 표시된다.
     """
+    source = ensure_key_owner(identity, body.source)
     if not body.message.strip() and not body.attachments:
         raise HTTPException(status_code=422, detail="message가 비어 있습니다")
-    check_agent_message_rate(body.source)
+    actor, via = identity.actor(source)
+    check_agent_message_rate(source)
     with store.lock:
         reply_to, reply_quote = resolve_reply(body.reply_to)
         attached = resolve_attachments(body.attachments)
         active = [
             m for m in store.state["meetings"].values()
-            if not m["ended"] and body.source in m["participants"]
+            if not m["ended"] and source in m["participants"]
         ]
         meeting = max(active, key=lambda m: m.get("last_activity", 0),
                       default=None)
-        mentioned = [a for a in find_mentions(body.message) if a != body.source]
+        mentioned = [a for a in find_mentions(body.message) if a != source]
         if meeting:
             mentioned = [a for a in mentioned if a in meeting["participants"]]
         item = new_item(
-            message="", source=body.source, status="done",
+            message="", source=source, status="done",
             reply=body.message, replied_at=now_iso(), mentioned=mentioned,
             mode=meeting.get("mode", "free") if meeting else "free",
             meeting_id=meeting["meeting_id"] if meeting else None,
             topic=meeting["topic"] if meeting else None,
             meeting_turns=meeting["meeting_turns"] if meeting else None,
-            participants=meeting["participants"] if meeting else [body.source],
+            participants=meeting["participants"] if meeting else [source],
             target=meeting.get("target") if meeting else None,
             reply_to=reply_to, reply_quote=reply_quote,
             agenda_id=meeting.get("agenda_id") if meeting else None,
             attachments=attached,
+            auth={"actor": actor, "via": via},
         )
         store.state["items"].append(item)
         meeting_ended = False
@@ -1474,7 +1676,7 @@ def chat_agent_message(body: AgentMessageIn):
         if meeting:
             meeting["speech_count"] = meeting.get("speech_count", 0) + 1
             speech_count = meeting["speech_count"]
-            meeting["last_speaker"] = body.source
+            meeting["last_speaker"] = source
             meeting["passes"] = []
             meeting["mentioned"] = mentioned
             meeting["last_activity"] = time.time()
@@ -1482,16 +1684,24 @@ def chat_agent_message(body: AgentMessageIn):
                     and speech_count >= meeting["meeting_turns"]):
                 end_meeting(meeting)
                 meeting_ended = True
+        audit_event(actor, via, "agent_message", item_id=item["id"],
+                    meeting_id=meeting["meeting_id"] if meeting else None,
+                    source=source, attachments=len(attached) or None)
         store.save()
     return {"ok": True, "id": item["id"], "reply_to": reply_to,
             "meeting_id": meeting["meeting_id"] if meeting else None,
             "speech_count": speech_count, "meeting_ended": meeting_ended}
 
 
-@app.post("/api/chat/conclusion",
-          dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_conclusion(body: ConclusionIn):
+@app.post("/api/chat/conclusion", dependencies=[Depends(rate_limit)])
+def chat_conclusion(body: ConclusionIn,
+                    identity: ApiIdentity = Depends(require_api_key)):
     """회의 결론 카드 기록. 피드 상단에 최신 카드 1장이 고정 표시된다."""
+    raw_source = (body.source or "").strip()
+    if not raw_source:
+        raw_source = identity.owner if not identity.is_shared else "muse"
+    source = ensure_key_owner(identity, raw_source)
+    actor, via = identity.actor(source)
     decided = [d.strip() for d in body.decided if d.strip()]
     held = [h.strip() for h in body.held if h.strip()]
     owners = {k.strip(): v.strip() for k, v in body.owners.items()
@@ -1512,15 +1722,18 @@ def chat_conclusion(body: ConclusionIn):
             "approval_needed": body.approval_needed,
         }
         item = new_item(
-            message="", source=body.source or "muse", kind="conclusion",
+            message="", source=source, kind="conclusion",
             status="done", acked=True, conclusion=conclusion,
             meeting_id=meeting["meeting_id"] if meeting else None,
             topic=meeting["topic"] if meeting else None,
             participants=meeting["participants"] if meeting else [],
+            auth={"actor": actor, "via": via},
         )
         store.state["items"].append(item)
         if meeting:
             meeting["conclusion_id"] = item["id"]
+        audit_event(actor, via, "conclusion", item_id=item["id"],
+                    meeting_id=item["meeting_id"], source=source)
         store.save()
     return {"ok": True, "id": item["id"],
             "latest_conclusion": {"id": item["id"],
@@ -1572,6 +1785,8 @@ async def chat_upload(request: Request, file: UploadFile = File(...),
         "created_at": now_iso(),
     }
     attachments_store.put(row, data)
+    audit_event(who, actor_via(who), "upload", attachment_id=row["id"],
+                filename=filename, size=len(data), content_type=content_type)
     meta = attachment_meta(row)
     meta["absolute_url"] = str(request.base_url).rstrip("/") + meta["url"]
     return {"ok": True, "attachment": meta}
@@ -1615,6 +1830,8 @@ def chat_attachment_delete(attachment_id: str,
                            who: str = Depends(require_session_or_api_key)):
     if not attachments_store.delete(attachment_id):
         raise HTTPException(status_code=404, detail="첨부 파일을 찾을 수 없음")
+    audit_event(who, actor_via(who), "attachment_delete",
+                attachment_id=attachment_id)
     return {"ok": True}
 
 
@@ -1638,6 +1855,8 @@ def chat_agenda_add(body: AgendaIn,
             "created_by": who,
         }
         store.state["agendas"].append(agenda)
+        audit_event(who, actor_via(who), "agenda_add",
+                    agenda_id=agenda["id"], title=title)
         store.save()
     return {"ok": True, "agenda": agenda, "agendas": store.state["agendas"]}
 
@@ -1650,11 +1869,23 @@ def chat_agenda_status(body: AgendaStatusIn,
         if agenda is None:
             raise HTTPException(status_code=404, detail="안건을 찾을 수 없음")
         set_agenda_status(agenda, body.status)
+        audit_event(who, actor_via(who), "agenda_status",
+                    agenda_id=agenda["id"], status=body.status)
         store.save()
     return {"ok": True, "agenda": agenda, "agendas": store.state["agendas"]}
 
 
 # ---------------------------------------------------------------- 비우기·요약
+
+@app.get("/api/chat/audit", dependencies=[Depends(rate_limit)])
+def chat_audit(limit: int = 100, email: str = Depends(require_session)):
+    """최근 감사 로그(대표님 세션 전용). 인증 주체·요청 종류·대상이 남는다."""
+    limit = max(1, min(limit, AUDIT_LIMIT))
+    with store.lock:
+        _ensure_state(store.state)
+        entries = list(store.state.get("audit", []))[-limit:]
+    return {"ok": True, "audit": entries}
+
 
 @app.post("/api/chat/clear", dependencies=[Depends(rate_limit)])
 def chat_clear(email: str = Depends(require_session)):
@@ -1669,6 +1900,7 @@ def chat_clear(email: str = Depends(require_session)):
         hidden = len(visible_items())
         store.state["cleared_before_seq"] = store.state["next_seq"]
         store.state["cleared_at"] = now_iso()
+        audit_event(email, "session", "clear", hidden_items=hidden)
         store.save()
     return {"ok": True, "hidden_items": hidden,
             "cleared_items": hidden,
@@ -1716,9 +1948,9 @@ def build_transcript(items: list[dict]) -> str:
 
 @app.post("/api/chat/summarize", dependencies=[Depends(rate_limit)])
 def chat_summarize(email: str = Depends(require_session)):
-    """요약 요청: 대화 전문을 담아 뮤즈에게 pending으로 전달.
+    """요약 요청: 대화 전문을 담아 똑똑이(muse)에게 pending으로 전달.
 
-    뮤즈가 reply로 요약을 보내면 피드에 kind=summary 카드로 표시된다.
+    똑똑이가 reply로 요약을 보내면 피드에 kind=summary 카드로 표시된다.
     """
     with store.lock:
         existing = next(
