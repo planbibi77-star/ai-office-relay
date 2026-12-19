@@ -25,6 +25,12 @@ services:
         sync: false
       - key: RELAY_KEY_BIRD
         sync: false
+      - key: RELAY_KEY_GEMINI
+        sync: false
+      - key: RELAY_KEY_GPT
+        sync: false
+      - key: RELAY_KEY_CODEX
+        sync: false
       - key: RELAY_SHARED_KEY
         sync: false
       - key: DATABASE_URL

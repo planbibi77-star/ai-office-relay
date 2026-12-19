@@ -22,7 +22,7 @@ os.environ.pop("DATABASE_URL", None)  # 테스트는 파일 저장으로 고정
 os.environ.pop("RELAY_AGENT_KEYS", None)
 os.environ.pop("SESSION_SECRET", None)
 for _agent in ("PICKLE", "MUSE", "CLICK", "BUTJJANG", "BIRD",
-               "ROK", "GEMINI", "CLAUDE", "GPT"):
+               "ROK", "GEMINI", "CLAUDE", "GPT", "CODEX"):
     os.environ.pop(f"RELAY_KEY_{_agent}", None)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -552,7 +552,7 @@ def test_pending_includes_recent_context(session_headers):
         ("web", "두 번째 안건입니다"),
     ]
     assert context[0]["name"] == "대표님"
-    assert context[1]["name"] == "똑똑이"
+    assert context[1]["name"] == "똑똑이(뮤즈1)"
     assert all(c["at"] for c in context)
 
 
@@ -758,7 +758,7 @@ def test_reply_to_quote_on_web_and_agent(session_headers, monkeypatch):
     assert result["reply_to"] == muse_item["id"]
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     quoted = [i for i in feed["items"] if i.get("reply_to") == muse_item["id"]]
-    assert quoted and quoted[0]["reply_quote"]["name"] == "똑똑이"
+    assert quoted and quoted[0]["reply_quote"]["name"] == "똑똑이(뮤즈1)"
     assert "답변입니다" in quoted[0]["reply_quote"]["text"]
     # 없는 원본은 404
     resp = client.post("/api/chat/send", headers=session_headers, json={
@@ -1177,21 +1177,121 @@ def test_default_participants_are_core_five(session_headers):
     result = send(session_headers, message="기본 참가 확인")
     assert result["delivered_to"] == list(main.CORE_AGENTS)
     assert set(result["delivered_to"]) == {"pickle", "muse", "click", "butjjang", "bird"}
-    assert "rok" not in result["delivered_to"]
+    # rok·claude(구 슬롯)와 gemini·gpt·codex(추후 연결 3인)는 기본 참가가 아니다
+    for slot in ("rok", "claude", "gemini", "gpt", "codex"):
+        assert slot not in result["delivered_to"]
+
+
+def test_standby_three_are_formal_slots_not_default():
+    # 추후 연결 3인은 정식 슬롯으로 AGENTS에 들어 있고, 기본 참가(CORE)는 아니다
+    assert main.STANDBY_AGENTS == ("gemini", "gpt", "codex")
+    for slot in main.STANDBY_AGENTS:
+        assert slot in main.AGENTS
+        assert slot not in main.CORE_AGENTS
+    # 구 슬롯은 호환용으로만 남는다
+    assert main.LEGACY_AGENTS == ("rok", "claude")
 
 
 def test_display_names_and_mentions_for_core_five():
+    # 사용자 지시: 붓짱이 뮤즈(뮤즈1), 똑순이는 뮤즈2, 플랜비는 피클2로 병기
     assert main.NAMES["pickle"] == "윙"
-    assert main.NAMES["muse"] == "똑똑이"
-    assert main.NAMES["click"] == "플랜비"
-    assert main.NAMES["butjjang"] == "똑순이"
+    assert main.NAMES["muse"] == "똑똑이(뮤즈1)"
+    assert main.NAMES["click"] == "플랜비(피클2)"
+    assert main.NAMES["butjjang"] == "똑순이(뮤즈2)"
     assert main.NAMES["bird"] == "버드"
+    # 추후 연결 3인 표시명
+    assert main.NAMES["gemini"] == "제미나이"
+    assert main.NAMES["gpt"] == "지피티"
+    assert main.NAMES["codex"] == "코덱스"
     assert main.find_mentions("@윙 @똑똑이 @플랜비 @똑순이 @버드 회의 시작") == list(main.CORE_AGENTS)
-    # 옛 호칭·옛 슬롯도 과거 메시지 호환으로 인식된다
+    # 병기 이름·옛 호칭·옛 슬롯도 각 주인에게만 잡힌다
     legacy = set(main.find_mentions("@뮤즈 @피클 @클릭 @붓짱 @록비서"))
     assert {"muse", "pickle", "click", "butjjang", "rok"} <= legacy
-    # @뮤즈2는 뮤즈(똑똑이)가 아니라 똑순이로만 잡힌다
+    # @뮤즈1 → 똑똑이(muse), @뮤즈2 → 똑순이(butjjang), @피클2 → 플랜비(click)
+    assert main.find_mentions("@뮤즈1") == ["muse"]
     assert main.find_mentions("@뮤즈2") == ["butjjang"]
+    assert main.find_mentions("@피클2") == ["click"]
+    # 예전 별칭 @피클은 윙(pickle), @뮤즈는 똑똑이(muse)
+    assert main.find_mentions("@피클") == ["pickle"]
+    assert main.find_mentions("@뮤즈") == ["muse"]
+
+
+def test_display_name_rendered_with_aliases_in_feed(session_headers):
+    # 세 사람과 각각 1:1 대화를 남긴 뒤, 비서가 보는 최근 맥락의 표시명을 확인
+    for source, text in (("muse", "똑똑이 답변"),
+                         ("click", "플랜비 답변"),
+                         ("butjjang", "똑순이 답변")):
+        send(session_headers, message=f"{source}에게 질문",
+             participants=[source], target=source, meeting_turns=1)
+        reply(pending(source)[0]["id"], text)
+    # 마지막 응답의 답글 인용 이름도 병기 표시명을 쓴다
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    last_web = [i for i in feed["items"] if i["source"] == "butjjang" and i.get("reply")][-1]
+    send(session_headers, message="좋아요", participants=["muse"],
+         target="muse", meeting_turns=1, reply_to=last_web["id"])
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    quoted = next(i for i in feed["items"]
+                  if i["source"] == "web" and i.get("reply_to") == last_web["id"])
+    assert quoted["reply_quote"]["name"] == "똑순이(뮤즈2)"
+    ctx = client.get("/api/chat/pending?source=muse", headers=API).json()["context"]
+    names = {c["source"]: c["name"] for c in ctx if c["source"] != "web"}
+    assert names["muse"] == "똑똑이(뮤즈1)"
+    assert names["click"] == "플랜비(피클2)"
+    assert names["butjjang"] == "똑순이(뮤즈2)"
+
+
+def test_standby_three_mentions_and_delivery(session_headers):
+    assert main.find_mentions("@제미나이 @지피티 @코덱스 의견") == ["gemini", "gpt", "codex"]
+    assert main.find_mentions("@gemini @gpt @codex") == ["gemini", "gpt", "codex"]
+    assert main.find_mentions("@챗지피티") == ["gpt"]
+    result = send(session_headers,
+                  message="@코덱스 코드 리뷰 부탁",
+                  participants=list(main.STANDBY_AGENTS), mode="free")
+    assert result["delivered_to"] == ["gemini", "gpt", "codex"]
+    assert result["mentioned"] == ["codex"]
+    # 지목받은 코덱스가 답하고 feed에 표시명 '코덱스'로 보인다
+    item = pending("codex")[0]
+    assert item["mentioned"] == ["codex"]
+    reply(item["id"], "코덱스 의견입니다")
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    assert any(i.get("source") == "codex" for i in feed["items"])
+    ctx = client.get("/api/chat/pending?source=codex", headers=API).json()["context"]
+    assert any(c["source"] == "codex" and c["name"] == "코덱스" for c in ctx)
+
+
+def test_codex_one_on_one_and_individual_key(session_headers, monkeypatch):
+    # RELAY_KEY_CODEX 개별 키: 코덱스 source 전용, 다른 source는 403
+    monkeypatch.setenv("RELAY_KEY_CODEX", "pk-codex-key")
+    headers = {"X-API-Key": "pk-codex-key"}
+    health = client.get("/healthz").json()
+    assert health["agent_keys_configured"] == ["codex"]
+    send(session_headers, message="1:1 코드 점검", participants=["codex"],
+         target="codex", meeting_turns=1)
+    assert client.get("/api/chat/signal?source=codex",
+                      headers=headers).status_code == 200
+    assert client.get("/api/chat/signal?source=muse",
+                      headers=headers).status_code == 403
+    items = pending_as("codex", "pk-codex-key")
+    assert len(items) == 1 and items[0]["target"] == "codex"
+    resp = client.post("/api/chat/reply",
+                       json={"id": items[0]["id"], "reply": "코덱스 1:1 답변"},
+                       headers=headers)
+    assert resp.status_code == 200, resp.text
+    # 코덱스 키로 다른 비서 사칭은 403
+    resp = client.post("/api/chat/agent-message",
+                       json={"source": "muse", "message": "사칭"}, headers=headers)
+    assert resp.status_code == 403
+
+
+def test_codex_via_relay_agent_keys_json(monkeypatch):
+    monkeypatch.setenv("RELAY_AGENT_KEYS", json.dumps(
+        {"codex": "json-codex-key", "gpt": "json-gpt-key"}))
+    assert client.get("/api/chat/signal?source=codex",
+                      headers={"X-API-Key": "json-codex-key"}).status_code == 200
+    assert client.get("/api/chat/signal?source=gpt",
+                      headers={"X-API-Key": "json-gpt-key"}).status_code == 200
+    health = client.get("/healthz").json()
+    assert health["agent_keys_configured"] == ["codex", "gpt"]
 
 
 def test_legacy_rok_data_still_readable(session_headers):

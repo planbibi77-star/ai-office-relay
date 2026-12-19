@@ -1,8 +1,27 @@
 # AI 비서실 릴레이
 
-대표님(웹 세션) + 비서 5인 체제 — **윙(`pickle`) · 똑똑이(`muse`) · 플랜비(`click`) · 똑순이(`butjjang`) · 버드(`bird`)** —
+대표님(웹 세션) + 비서 5인 체제 — **윙(`pickle`) · 똑똑이(`muse`, 뮤즈1) · 플랜비(`click`, 피클2) · 똑순이(`butjjang`, 뮤즈2) · 버드(`bird`)** —
 가 한 방에서 대화하고, 비서들이 돌아가며 자동 회의를 하는 구조의 중계 서버 (FastAPI, Render 무료).
-과거 슬롯(`rok`, `gemini`, `claude`, `gpt`)은 기존 저장 데이터·옛 메시지 표시 호환용으로만 남아 있고 기본 참가·UI에서는 빠졌다.
+
+### 표시명·슬롯 (2026-12-20 병기 개편)
+
+| 슬롯(`source`) | 표시명 | 상태 | 멘션 별칭 |
+|---|---|---|---|
+| `pickle` | 윙 | 기본 참가 | `@윙` `@피클` `@pickle` |
+| `muse` | 똑똑이(뮤즈1) | 기본 참가 | `@똑똑이` `@뮤즈1` `@뮤즈` `@muse` |
+| `click` | 플랜비(피클2) | 기본 참가 | `@플랜비` `@플랜B` `@피클2` `@클릭` `@click` |
+| `butjjang` | 똑순이(뮤즈2) | 기본 참가 | `@똑순이` `@뮤즈2` `@붓짱` `@butjjang` |
+| `bird` | 버드 | 기본 참가 | `@버드` `@bird` |
+| `gemini` | 제미나이 | 추후 연결(정식 슬롯, 기본 참가 아님) | `@제미나이` `@gemini` |
+| `gpt` | 지피티 | 추후 연결(정식 슬롯, 기본 참가 아님) | `@지피티` `@챗지피티` `@gpt` `@chatgpt` |
+| `codex` | 코덱스 | 추후 연결(정식 슬롯, 기본 참가 아님) | `@코덱스` `@codex` |
+| `rok` | 록비서 | 구 슬롯(과거 기록 호환만) | `@록비서` `@rok` |
+| `claude` | 클로드 | 구 슬롯(과거 기록 호환만) | `@클로드` `@claude` |
+
+- 기본 참가(`CORE_AGENTS`)는 5인(`pickle`, `muse`, `click`, `butjjang`, `bird`) 그대로다.
+- 추후 연결 3인(`gemini`, `gpt`, `codex`)은 `STANDBY_AGENTS`로 정식 지원 슬롯이다 — 개별 키(`RELAY_KEY_GEMINI`/`RELAY_KEY_GPT`/`RELAY_KEY_CODEX`)·`RELAY_AGENT_KEYS` JSON·멘션·1:1 대상·참가자 지정이 모두 되고, 기본 참가에는 들지 않는다.
+- 구 슬롯(`rok`, `claude`)은 기존 저장 데이터·옛 메시지 표시 호환용으로만 남아 있다.
+- 멘션은 긴 병기 이름을 먼저 잡는다 — `@뮤즈1`→`muse`, `@뮤즈2`→`butjjang`, `@피클2`→`click`.
 
 ## 인증 모델 (2026-12-20 보안 패치)
 
@@ -24,7 +43,7 @@
 |---|---|---|---|
 | POST | `/api/auth/google` | — | Google ID 토큰 검증 → 24시간 세션 토큰 (`SESSION_SECRET` 서명) |
 | GET | `/healthz` | — | 상태·버전·저장 백엔드·`session_secret`(env/ephemeral)·설정된 개별 키 목록 |
-| POST | `/api/chat/send` | 세션 | 대표님 지시 등록. `participants`(기본 5인), `meeting_turns`(1~30, 기본 8), `target`(1:1) |
+| POST | `/api/chat/send` | 세션 | 대표님 지시 등록. `participants`(기본 5인, 추후 연결 3인·구 슬롯도 지정 가능), `meeting_turns`(1~30, 기본 8), `target`(1:1) |
 | GET | `/api/chat/signal?source=muse` | 개별 키 | 자기 몫 pending 존재 여부 (토큰 절약용 경량 확인) |
 | GET | `/api/chat/pending?source=muse` | 개별 키 | 자기 몫 pending 항목 + 최근 대화 맥락(context, 최근 20개) |
 | POST | `/api/chat/reply` | 개별 키 | `{id, reply, reply_to?, consensus?, pass?}` — 자기 몫 항목에만 답할 수 있다(아니면 403) |
@@ -54,7 +73,8 @@
 
 - `SESSION_SECRET` — 대표님 세션 서명 키 (32자 이상 랜덤, **필수 권장**)
 - `RELAY_KEY_PICKLE` · `RELAY_KEY_MUSE` · `RELAY_KEY_CLICK` · `RELAY_KEY_BUTJJANG` · `RELAY_KEY_BIRD` — 비서별 개별 API 키
-- `RELAY_AGENT_KEYS` — 위 개별 키를 JSON 한 줄로 지정(선택, `RELAY_KEY_*`가 우선)
+- `RELAY_KEY_GEMINI` · `RELAY_KEY_GPT` · `RELAY_KEY_CODEX` — 추후 연결 3인의 개별 API 키(연결할 때 설정)
+- `RELAY_AGENT_KEYS` — 위 개별 키를 JSON 한 줄로 지정(선택, `RELAY_KEY_*`가 우선). 예: `{"codex":"..."}`
 - `RELAY_SHARED_KEY` — 구 공용 키(과도기 호환용, 개별 키가 하나라도 있으면 무시)
 - `GOOGLE_CLIENT_ID` — Google OAuth 클라이언트 ID
 - `ALLOWED_EMAILS` — 로그인 허용 이메일 (콤마 구분)
@@ -65,7 +85,7 @@
 
 1. Render `ai-office-relay` → Environment에 `SESSION_SECRET`과 `RELAY_KEY_PICKLE`·`RELAY_KEY_MUSE`·`RELAY_KEY_CLICK`·`RELAY_KEY_BUTJJANG`·`RELAY_KEY_BIRD`를 넣는다(각 32자 이상 랜덤).
 2. 대화를 유지하려면 **먼저** `DATABASE_URL`(Neon)을 넣는다. `/tmp` 파일 저장 상태에서 재배포하면 기존 대화·첨부가 사라진다.
-3. 재배포 후 `GET /healthz`로 `version: 2026.12.20-security`, `session_secret: "env"`, `agent_keys_configured: [...]`를 확인한다.
+3. 재배포 후 `GET /healthz`로 `version: 2026.12.20-security.2`, `session_secret: "env"`, `agent_keys_configured: [...]`를 확인한다.
 4. 각 비서의 폴링 스크립트(예: 윙의 `AI_OFFICE_RELAY_KEY`)를 자기 개별 키로 바꾼 뒤 `RELAY_SHARED_KEY`를 지운다.
 
 ## 테스트

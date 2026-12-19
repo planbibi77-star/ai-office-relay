@@ -1,8 +1,9 @@
 """AI 비서실 릴레이 서버.
 
-대표님(web)과 비서 5인 체제(pickle=윙, muse=똑똑이, click=플랜비, butjjang=똑순이, bird=버드)이
-한 방에서 대화하는 중계 서버. 과거 슬롯(rok, gemini, claude, gpt)은 기존 저장 데이터·옛 메시지
-표시 호환용으로만 남겨 두고 기본 참가·UI 노출에서 제외한다.
+대표님(web)과 비서 5인 체제(pickle=윙, muse=똑똑이(뮤즈1), click=플랜비(피클2), butjjang=똑순이(뮤즈2), bird=버드)이
+한 방에서 대화하는 중계 서버. 추후 연결 예정 3인(gemini=제미나이, gpt=지피티, codex=코덱스)은
+정식 슬롯(개별 키·멘션·참가 선택 가능)이되 기본 참가에는 넣지 않는다. 과거 슬롯(rok, claude)은
+기존 저장 데이터·옛 메시지 표시 호환용으로만 남겨 두고 기본 참가·UI 노출에서 제외한다.
 회의 방식은 자유 토론(free, 기본)과 순서제(round)를 지원한다.
 자유 토론: 지시가 선택된 비서 전원에게 전달되고, 각 비서는 답하거나
 패스할 수 있다. 지목(@똑똑이 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
@@ -48,19 +49,23 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, model_validator
 
-# 현재 5인 체제(기본 참가·UI 노출 순서).
+# 현재 가동 중인 5인(기본 참가·UI 노출 순서).
 CORE_AGENTS = ("pickle", "muse", "click", "butjjang", "bird")
+# 추후 연결 예정 3인: 정식 슬롯(개별 키·멘션·참가 선택 가능)이지만 기본 참가는 아니다.
+STANDBY_AGENTS = ("gemini", "gpt", "codex")
 # 과거 슬롯: 기존 저장 데이터·옛 메시지 표시 호환용으로만 유지한다(기본 참가·UI 비노출).
-LEGACY_AGENTS = ("rok", "gemini", "claude", "gpt")
-AGENTS = CORE_AGENTS + LEGACY_AGENTS
+LEGACY_AGENTS = ("rok", "claude")
+AGENTS = CORE_AGENTS + STANDBY_AGENTS + LEGACY_AGENTS
 AgentId = Literal["pickle", "muse", "click", "butjjang", "bird",
-                  "rok", "gemini", "claude", "gpt"]
+                  "gemini", "gpt", "codex", "rok", "claude"]
 NAMES = {
     "web": "대표님",
-    "pickle": "윙", "muse": "똑똑이", "click": "플랜비",
-    "butjjang": "똑순이", "bird": "버드",
+    "pickle": "윙", "muse": "똑똑이(뮤즈1)", "click": "플랜비(피클2)",
+    "butjjang": "똑순이(뮤즈2)", "bird": "버드",
+    # 추후 연결 예정 3인
+    "gemini": "제미나이", "gpt": "지피티", "codex": "코덱스",
     # 구 슬롯 표시명(과거 기록 렌더링 호환)
-    "rok": "록비서", "gemini": "제미나이", "claude": "클로드", "gpt": "챗지피티",
+    "rok": "록비서", "claude": "클로드",
 }
 MAX_TURNS = 30
 DEFAULT_TURNS = {"free": 12, "round": 8}
@@ -78,14 +83,18 @@ MAX_ATTACHMENTS_PER_MESSAGE = 10
 # 한국어 이름 뒤 \b는 조사가 붙으면 경계가 잡히지 않아 영문·숫자만 제외하는 lookahead를 쓴다.
 MENTION_PATTERNS = {
     "pickle": re.compile(r"@(윙|피클|pickle)(?![A-Za-z0-9_])", re.IGNORECASE),
-    "muse": re.compile(r"@(똑똑이|뮤즈|muse)(?![A-Za-z0-9_])", re.IGNORECASE),
-    "click": re.compile(r"@(플랜비|플랜b|클릭|click)(?![A-Za-z0-9_])", re.IGNORECASE),
+    # 병기 이름(뮤즈1·피클2·뮤즈2)도 그 주인에게만 잡히도록 긴 이름을 먼저 둔다.
+    # (예: @뮤즈1 → muse, @뮤즈2 → butjjang, @피클2 → click)
+    "muse": re.compile(r"@(똑똑이|뮤즈1|뮤즈|muse)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "click": re.compile(r"@(플랜비|플랜b|피클2|클릭|click)(?![A-Za-z0-9_])", re.IGNORECASE),
     "butjjang": re.compile(r"@(똑순이|뮤즈2|붓짱|butjjang)(?![A-Za-z0-9_])", re.IGNORECASE),
     "bird": re.compile(r"@(버드|bird)(?![A-Za-z0-9_])", re.IGNORECASE),
-    "rok": re.compile(r"@(록비서|rok)(?![A-Za-z0-9_])", re.IGNORECASE),
     "gemini": re.compile(r"@(제미나이|gemini)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "gpt": re.compile(r"@(지피티|챗지피티|gpt|chatgpt)(?![A-Za-z0-9_])", re.IGNORECASE),
+    "codex": re.compile(r"@(코덱스|codex)(?![A-Za-z0-9_])", re.IGNORECASE),
+    # 구 슬롯(과거 기록 호환)
+    "rok": re.compile(r"@(록비서|rok)(?![A-Za-z0-9_])", re.IGNORECASE),
     "claude": re.compile(r"@(클로드|claude)(?![A-Za-z0-9_])", re.IGNORECASE),
-    "gpt": re.compile(r"@(챗지피티|gpt|chatgpt)(?![A-Za-z0-9_])", re.IGNORECASE),
 }
 
 
@@ -1000,7 +1009,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.20-security"
+APP_VERSION = "2026.12.20-security.2"
 
 
 @app.get("/healthz")
