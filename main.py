@@ -140,12 +140,240 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# ---------------------------------------------------------------- 부서·업무 대시보드
+# 실무 4인 체제 기반 업무부서 배치(2026-12-20 대표님 지시로 윙이 조율).
+# 추후 연결 4인(버드·제미나이·지피티·코덱스)은 대시보드에 '추후 합류 예정' 배지로만 표시한다.
+TASK_STATUSES = ("진행중", "대기", "완료")
+TASK_PRIORITIES = ("높음", "보통", "낮음")
+MAX_TASKS_PER_DEPARTMENT = 100
+UPCOMING_MEMBERS = (
+    {"id": "bird", "name": "버드", "note": "네이버 블로그 자동화"},
+    {"id": "gemini", "name": "제미나이", "note": ""},
+    {"id": "gpt", "name": "지피티", "note": ""},
+    {"id": "codex", "name": "코덱스", "note": ""},
+)
+
+
+def _seed_task(title: str, status: str, priority: str, owner: str,
+               progress: int, note: str = "", ts: str = "") -> dict:
+    return {
+        "id": uuid.uuid4().hex, "title": title, "status": status,
+        "priority": priority, "owner": owner, "progress": progress,
+        "note": note, "created_at": ts, "updated_at": ts,
+        "updated_by": "seed",
+    }
+
+
+def _default_departments() -> list[dict]:
+    """초기 시드: 4개 부서 + 현재 진행 중인 대표 프로젝트.
+
+    저장 데이터에 departments가 없을 때(첫 기동·마이그레이션) 한 번 채운다.
+    """
+    ts = now_iso()
+    return [
+        {
+            "id": "planning", "name": "총괄·기획부", "icon": "📋",
+            "color": "#4F46E5", "lead": "pickle", "support": ["click"],
+            "mission": "GitHub/Render 배포·보안 관리, 피클 미니앱·외부 투표 웹 구축, "
+                       "수익 파이프라인 PDCA 루틴, 메일·일정 총괄",
+            "created_at": ts, "updated_at": ts,
+            "tasks": [
+                _seed_task("비서실 상단 부서 네비바·업무 진행 대시보드 구현",
+                           "진행중", "높음", "pickle", 80,
+                           "릴레이 /api/departments + 웹 부서 대시보드", ts),
+                _seed_task("수익 파이프라인 PDCA 루틴 점검·운영",
+                           "진행중", "보통", "pickle", 60,
+                           "PDCA Cycle 일일 점검 유지", ts),
+                _seed_task("GitHub·Render 배포 및 계정 보안 관리",
+                           "진행중", "보통", "pickle", 55,
+                           "Neon DATABASE_URL·개별 키 설정 점검", ts),
+                _seed_task("외부 공개 참석/미참석 투표 페이지·미니앱 연동",
+                           "완료", "보통", "click", 100,
+                           "공개 투표 페이지 배포 완료", ts),
+            ],
+        },
+        {
+            "id": "research", "name": "리서치·전략부", "icon": "🔍",
+            "color": "#7C3AED", "lead": "muse", "support": ["pickle"],
+            "mission": "유튜브/AI/디자인 리서치 및 학습 인덱스 정리, "
+                       "신규 수익화 전략·시놉시스·팩트체크 설계",
+            "created_at": ts, "updated_at": ts,
+            "tasks": [
+                _seed_task("유튜브·AI·디자인 리서치 및 학습 인덱스 정리",
+                           "진행중", "보통", "muse", 60,
+                           "주제별 학습 노트 인덱스 갱신", ts),
+                _seed_task("신규 수익화 전략·시놉시스·팩트체크 설계",
+                           "진행중", "높음", "muse", 45,
+                           "수익화 트랙별 전략안·팩트체크", ts),
+                _seed_task("AI 도구·프롬프트 학습 노트 주제별 정리",
+                           "완료", "보통", "muse", 100,
+                           "학습 자료 notes/ 인덱스 완료", ts),
+            ],
+        },
+        {
+            "id": "marketing", "name": "마케팅·영업부", "icon": "📣",
+            "color": "#D97706", "lead": "click", "support": ["butjjang"],
+            "mission": "비로그인 이벤트 매일 09:30 자동응모, 유튜브 쇼츠(영어/한국어), "
+                       "당근/숨고/포스타입 외부 유입 퍼널",
+            "created_at": ts, "updated_at": ts,
+            "tasks": [
+                _seed_task("비로그인 이벤트 매일 09:30 자동응모 운영",
+                           "진행중", "높음", "click", 80,
+                           "플랜비 자동응모 스케줄 유지", ts),
+                _seed_task("유튜브 쇼츠 운영 (상식vs비상식 · Common Sense vs Nonsense)",
+                           "진행중", "보통", "click", 50,
+                           "영어·한국어 채널 주간 업로드", ts),
+                _seed_task("당근마켓·숨고·포스타입 외부 유입 퍼널 설계",
+                           "대기", "보통", "click", 0,
+                           "숏폼 입문 특가·디자인 외주 소재 준비", ts),
+                _seed_task("픽셀 스튜디오 무료 이벤트·멘헤라 스티커 배포",
+                           "완료", "보통", "butjjang", 100,
+                           "이벤트 글·스티커 배포 완료", ts),
+            ],
+        },
+        {
+            "id": "content", "name": "콘텐츠·제작부", "icon": "🎨",
+            "color": "#DB2777", "lead": "butjjang", "support": ["muse"],
+            "mission": "포스타입 야르 연재(《이별은, 계약서 마지막 장에》·외전), "
+                       "20초 숏폼 드라마·컷신 시안, 캐릭터톡·SNS 웹툰 제작",
+            "created_at": ts, "updated_at": ts,
+            "tasks": [
+                _seed_task("포스타입 야르 29~48화 순차 발행",
+                           "진행중", "높음", "butjjang", 65,
+                           "임시저장 완료분 순차 공개", ts),
+                _seed_task("20초 숏폼 드라마 컷신 시안 제작",
+                           "대기", "보통", "butjjang", 0,
+                           "컷신 구성·대본 시안", ts),
+                _seed_task("캐릭터톡 8종 공개 등록",
+                           "완료", "높음", "butjjang", 100,
+                           "강도현·백승호·뭉치 등 8종 공개", ts),
+                _seed_task("우비냥과 친구들 SNS 웹툰 1~3편 영상",
+                           "완료", "보통", "butjjang", 100,
+                           "15초 영상·연회 BGM 적용", ts),
+            ],
+        },
+    ]
+
+
+def _ensure_departments(state: dict) -> None:
+    depts = state.get("departments")
+    if not isinstance(depts, list) or not depts:
+        state["departments"] = _default_departments()
+        return
+    for dept in depts:
+        if not isinstance(dept, dict):
+            continue
+        dept.setdefault("icon", "📌")
+        dept.setdefault("color", "#4F46E5")
+        dept.setdefault("support", [])
+        dept.setdefault("mission", "")
+        dept.setdefault("created_at", now_iso())
+        dept.setdefault("updated_at", dept["created_at"])
+        if not isinstance(dept.get("tasks"), list):
+            dept["tasks"] = []
+        for task in dept["tasks"]:
+            if not isinstance(task, dict):
+                continue
+            task.setdefault("status", "대기")
+            task.setdefault("priority", "보통")
+            task.setdefault("owner", dept.get("lead"))
+            task.setdefault("progress", 0)
+            task.setdefault("note", "")
+            task.setdefault("created_at", dept["created_at"])
+            task.setdefault("updated_at", task["created_at"])
+            task.setdefault("updated_by", "seed")
+
+
+def task_progress(task: dict) -> int:
+    """태스크 진행률(0~100). 완료=100, 대기=0, 진행중=저장값(없으면 0)."""
+    status = task.get("status")
+    if status == "완료":
+        return 100
+    if status == "대기":
+        return 0
+    try:
+        value = int(task.get("progress") or 0)
+    except (TypeError, ValueError):
+        value = 0
+    return max(0, min(100, value))
+
+
+def dept_counts(dept: dict) -> dict:
+    tasks = dept.get("tasks", [])
+    return {
+        "total": len(tasks),
+        "진행중": sum(1 for t in tasks if t.get("status") == "진행중"),
+        "대기": sum(1 for t in tasks if t.get("status") == "대기"),
+        "완료": sum(1 for t in tasks if t.get("status") == "완료"),
+    }
+
+
+def dept_progress(dept: dict) -> int:
+    tasks = dept.get("tasks", [])
+    if not tasks:
+        return 0
+    return round(sum(task_progress(t) for t in tasks) / len(tasks))
+
+
+def task_view(task: dict) -> dict:
+    return {**task, "progress": task_progress(task)}
+
+
+def department_view(dept: dict) -> dict:
+    tasks = dept.get("tasks", [])
+    view = {k: dept.get(k) for k in
+            ("id", "name", "icon", "color", "lead", "support", "mission",
+             "created_at")}
+    view["tasks"] = [task_view(t) for t in tasks]
+    view["counts"] = dept_counts(dept)
+    view["progress"] = dept_progress(dept)
+    stamps = [dept.get("updated_at") or ""] + [t.get("updated_at") or ""
+                                                 for t in tasks]
+    view["updated_at"] = max(stamps) if stamps else None
+    return view
+
+
+def departments_payload() -> dict:
+    depts = [d for d in (store.state.get("departments") or [])
+             if isinstance(d, dict)]
+    views = [department_view(d) for d in depts]
+    all_tasks = [t for d in depts for t in d.get("tasks", [])
+                 if isinstance(t, dict)]
+    summary = {
+        "departments": len(views),
+        "total": len(all_tasks),
+        "in_progress": sum(1 for t in all_tasks if t.get("status") == "진행중"),
+        "waiting": sum(1 for t in all_tasks if t.get("status") == "대기"),
+        "done": sum(1 for t in all_tasks if t.get("status") == "완료"),
+        "progress": round(sum(task_progress(t) for t in all_tasks) /
+                          len(all_tasks)) if all_tasks else 0,
+    }
+    upcoming = [{**m, "badge": "추후 합류 예정"} for m in UPCOMING_MEMBERS]
+    return {"ok": True, "departments": views, "summary": summary,
+            "upcoming": upcoming}
+
+
+def find_department(dept_id: Optional[str]) -> Optional[dict]:
+    if not dept_id:
+        return None
+    return next((d for d in (store.state.get("departments") or [])
+                 if isinstance(d, dict) and d.get("id") == dept_id), None)
+
+
+def find_task(dept: dict, task_id: Optional[str]) -> Optional[dict]:
+    if not task_id:
+        return None
+    return next((t for t in dept.get("tasks", [])
+                 if isinstance(t, dict) and t.get("id") == task_id), None)
+
+
 # ---------------------------------------------------------------- 상태 저장
 
 def _empty_state() -> dict:
     return {"items": [], "meetings": {}, "agendas": [],
             "cleared_before_seq": 0, "cleared_at": None, "next_seq": 1,
-            "guide_downloads": {"total": 0, "days": {}}, "audit": []}
+            "guide_downloads": {"total": 0, "days": {}}, "audit": [],
+            "departments": _default_departments()}
 
 
 def _ensure_state(state: dict) -> dict:
@@ -180,6 +408,7 @@ def _ensure_state(state: dict) -> dict:
     for agenda in state["agendas"]:
         agenda.setdefault("status", "waiting")
         agenda.setdefault("meeting_id", None)
+    _ensure_departments(state)
     return state
 
 
@@ -784,6 +1013,26 @@ class AgendaStatusIn(BaseModel):
     status: Literal["waiting", "active", "done"]
 
 
+class DeptTaskIn(BaseModel):
+    """부서 업무 추가(task_id 없음) 또는 수정(task_id 있음)."""
+    department_id: str
+    task_id: Optional[str] = None
+    title: Optional[str] = Field(default=None, max_length=200)
+    status: Optional[Literal["진행중", "대기", "완료"]] = None
+    priority: Optional[Literal["높음", "보통", "낮음"]] = None
+    owner: Optional[AgentId] = None
+    progress: Optional[int] = Field(default=None, ge=0, le=100)
+    note: Optional[str] = Field(default=None, max_length=300)
+
+
+class DeptTaskStatusIn(BaseModel):
+    department_id: str
+    task_id: str
+    status: Literal["진행중", "대기", "완료"]
+    progress: Optional[int] = Field(default=None, ge=0, le=100)
+    note: Optional[str] = Field(default=None, max_length=300)
+
+
 # ---------------------------------------------------------------- 앱
 
 app = FastAPI(title="AI 비서실 릴레이")
@@ -1009,7 +1258,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.20-core4.1"
+APP_VERSION = "2026.12.20-depts.1"
 
 
 @app.get("/healthz")
@@ -1018,6 +1267,8 @@ def healthz():
     return {"ok": True, "storage": store.backend, "version": APP_VERSION,
             "core_agents": list(CORE_AGENTS),
             "standby_agents": list(STANDBY_AGENTS),
+            "departments": [d.get("id") for d in
+                           (store.state.get("departments") or []) if isinstance(d, dict)],
             "session_secret": session_secret_source(),
             "agent_keys_configured": sorted(keys.keys()),
             "shared_key_fallback": shared_key_enabled(keys)}
@@ -1884,6 +2135,125 @@ def chat_agenda_status(body: AgendaStatusIn,
                     agenda_id=agenda["id"], status=body.status)
         store.save()
     return {"ok": True, "agenda": agenda, "agendas": store.state["agendas"]}
+
+
+# ---------------------------------------------------------------- 부서·업무 대시보드 API
+
+@app.get("/api/departments", dependencies=[Depends(rate_limit)])
+def departments_get(who: str = Depends(require_session_or_api_key)):
+    """부서별 업무 진행 현황(대표님 세션 또는 비서 API 키)."""
+    with store.lock:
+        _ensure_state(store.state)
+        return departments_payload()
+
+
+def _apply_status(task: dict, status: str, progress: Optional[int]) -> None:
+    """상태 변경 시 진행률 보정: 완료=100, 대기=0, 진행중=기존 유지(없으면 50)."""
+    previous = task_progress(task)
+    task["status"] = status
+    if progress is not None:
+        task["progress"] = progress
+    elif status == "완료":
+        task["progress"] = 100
+    elif status == "대기":
+        task["progress"] = 0
+    elif previous in (0, 100):
+        task["progress"] = 50
+    else:
+        task["progress"] = previous
+
+
+@app.post("/api/departments/task", dependencies=[Depends(rate_limit)])
+def departments_task_save(body: DeptTaskIn,
+                          who: str = Depends(require_session_or_api_key)):
+    """업무 추가(task_id 없음) 또는 수정(task_id 있음)."""
+    with store.lock:
+        _ensure_state(store.state)
+        dept = find_department(body.department_id)
+        if dept is None:
+            raise HTTPException(status_code=404, detail="부서를 찾을 수 없음")
+        tasks = dept.setdefault("tasks", [])
+        stamp = now_iso()
+        if body.task_id:
+            task = find_task(dept, body.task_id)
+            if task is None:
+                raise HTTPException(status_code=404, detail="업무를 찾을 수 없음")
+            if body.title is not None:
+                title = body.title.strip()
+                if not title:
+                    raise HTTPException(status_code=422, detail="업무 제목이 비어 있습니다")
+                task["title"] = title
+            if body.priority is not None:
+                task["priority"] = body.priority
+            if body.owner is not None:
+                task["owner"] = body.owner
+            if body.note is not None:
+                task["note"] = body.note.strip()
+            if body.status is not None:
+                _apply_status(task, body.status, body.progress)
+            elif body.progress is not None:
+                task["progress"] = body.progress
+            task["updated_at"] = stamp
+            task["updated_by"] = who
+            action = "dept_task_update"
+        else:
+            title = (body.title or "").strip()
+            if not title:
+                raise HTTPException(status_code=422, detail="업무 제목이 비어 있습니다")
+            if len(tasks) >= MAX_TASKS_PER_DEPARTMENT:
+                raise HTTPException(status_code=422, detail="부서 업무가 너무 많습니다")
+            status_value = body.status or "대기"
+            if body.progress is not None:
+                progress = body.progress
+            else:
+                progress = {"완료": 100, "진행중": 50, "대기": 0}[status_value]
+            task = {
+                "id": uuid.uuid4().hex, "title": title, "status": status_value,
+                "priority": body.priority or "보통",
+                "owner": body.owner or dept.get("lead"),
+                "progress": progress, "note": (body.note or "").strip(),
+                "created_at": stamp, "updated_at": stamp, "updated_by": who,
+            }
+            tasks.append(task)
+            action = "dept_task_add"
+        dept["updated_at"] = stamp
+        audit_event(who, actor_via(who), action,
+                    department_id=dept["id"], task_id=task["id"],
+                    title=task["title"], status=task["status"])
+        store.save()
+        payload = departments_payload()
+        payload["department"] = department_view(dept)
+        payload["task"] = task_view(task)
+        return payload
+
+
+@app.post("/api/departments/task/status", dependencies=[Depends(rate_limit)])
+def departments_task_status(body: DeptTaskStatusIn,
+                            who: str = Depends(require_session_or_api_key)):
+    """업무 상태 변경(진행중/대기/완료) + 진행률 자동 보정."""
+    with store.lock:
+        _ensure_state(store.state)
+        dept = find_department(body.department_id)
+        if dept is None:
+            raise HTTPException(status_code=404, detail="부서를 찾을 수 없음")
+        task = find_task(dept, body.task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="업무를 찾을 수 없음")
+        _apply_status(task, body.status, body.progress)
+        if body.note is not None:
+            task["note"] = body.note.strip()
+        stamp = now_iso()
+        task["updated_at"] = stamp
+        task["updated_by"] = who
+        dept["updated_at"] = stamp
+        audit_event(who, actor_via(who), "dept_task_status",
+                    department_id=dept["id"], task_id=task["id"],
+                    title=task["title"], status=task["status"])
+        store.save()
+        payload = departments_payload()
+        payload["department"] = department_view(dept)
+        payload["task"] = task_view(task)
+        return payload
 
 
 # ---------------------------------------------------------------- 비우기·요약

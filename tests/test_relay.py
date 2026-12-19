@@ -1319,3 +1319,198 @@ def test_legacy_rok_data_still_readable(session_headers):
     # 옛 슬롯도 API 호환으로 요청은 여전히 가능
     result = send(session_headers, target="rok", meeting_turns=1)
     assert result["delivered_to"] == ["rok"]
+
+
+# ---------------------------------------------------------------- 부서·업무 대시보드
+
+def dept_task_add(headers, **kwargs):
+    payload = {"department_id": "content", "title": "테스트 업무"}
+    payload.update(kwargs)
+    return client.post("/api/departments/task", json=payload, headers=headers)
+
+
+def dept_task_status(headers, department_id, task_id, status, **kwargs):
+    payload = {"department_id": department_id, "task_id": task_id,
+               "status": status}
+    payload.update(kwargs)
+    return client.post("/api/departments/task/status", json=payload,
+                       headers=headers)
+
+
+def test_departments_require_auth():
+    assert client.get("/api/departments").status_code == 401
+    assert dept_task_add({}).status_code == 401
+    assert dept_task_status({}, "content", "x", "완료").status_code == 401
+
+
+def test_departments_default_seed(session_headers):
+    resp = client.get("/api/departments", headers=session_headers)
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    ids = [d["id"] for d in data["departments"]]
+    assert ids == ["planning", "research", "marketing", "content"]
+    names = {d["id"]: d["name"] for d in data["departments"]}
+    assert names == {"planning": "총괄·기획부", "research": "리서치·전략부",
+                     "marketing": "마케팅·영업부", "content": "콘텐츠·제작부"}
+    leads = {d["id"]: (d["lead"], d["support"]) for d in data["departments"]}
+    assert leads["planning"] == ("pickle", ["click"])
+    assert leads["research"] == ("muse", ["pickle"])
+    assert leads["marketing"] == ("click", ["butjjang"])
+    assert leads["content"] == ("butjjang", ["muse"])
+    # 접속 즉시 빈 화면이 아니어야 한다: 부서마다 기본 업무가 시드된다
+    for dept in data["departments"]:
+        assert dept["tasks"], dept["id"]
+        assert dept["mission"]
+        assert 0 <= dept["progress"] <= 100
+        assert dept["counts"]["total"] == len(dept["tasks"])
+        assert dept["updated_at"]
+    summary = data["summary"]
+    assert summary["departments"] == 4
+    assert summary["total"] == len([t for d in data["departments"] for t in d["tasks"]])
+    assert summary["total"] == summary["in_progress"] + summary["waiting"] + summary["done"]
+    assert summary["in_progress"] > 0 and summary["done"] > 0 and summary["waiting"] > 0
+    # 실제 진행 중인 대표 프로젝트가 시드에 들어 있다
+    titles = [t["title"] for d in data["departments"] for t in d["tasks"]]
+    assert any("29~48화" in t for t in titles)
+    assert any("20초" in t for t in titles)
+    assert any("09:30" in t for t in titles)
+    assert any("부서 네비바" in t for t in titles)
+    # 추후 합류 예정 4인은 배지로 표시된다
+    upcoming = {u["id"]: u for u in data["upcoming"]}
+    assert set(upcoming) == {"bird", "gemini", "gpt", "codex"}
+    assert upcoming["bird"]["badge"] == "추후 합류 예정"
+    assert upcoming["bird"]["name"] == "버드"
+    assert "네이버 블로그 자동화" in upcoming["bird"]["note"]
+
+
+def test_departments_get_with_api_key():
+    resp = client.get("/api/departments", headers=API)
+    assert resp.status_code == 200
+    assert len(resp.json()["departments"]) == 4
+
+
+def test_department_task_add_update_and_status(session_headers):
+    before = client.get("/api/departments", headers=session_headers).json()
+    before_dept = next(d for d in before["departments"] if d["id"] == "content")
+    before_total = before["summary"]["total"]
+
+    added = dept_task_add(session_headers, department_id="content",
+                          title="  유튜브 쇼츠 4편 기획  ", priority="높음")
+    assert added.status_code == 200, added.text
+    body = added.json()
+    assert body["ok"] is True
+    task = body["task"]
+    assert task["title"] == "유튜브 쇼츠 4편 기획"
+    assert task["status"] == "대기"
+    assert task["progress"] == 0
+    assert task["priority"] == "높음"
+    assert task["owner"] == "butjjang"  # 지정하지 않으면 부서 주담당
+    assert task["updated_by"] == "boss@example.com"
+    assert body["summary"]["total"] == before_total + 1
+    assert body["summary"]["waiting"] == before["summary"]["waiting"] + 1
+
+    # 진행중으로 변경 → 진행률 50
+    moved = dept_task_status(session_headers, "content", task["id"], "진행중")
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["task"]["status"] == "진행중"
+    assert moved.json()["task"]["progress"] == 50
+
+    # 완료로 변경 → 진행률 100, 완료 수 증가
+    done = dept_task_status(session_headers, "content", task["id"], "완료")
+    assert done.status_code == 200
+    assert done.json()["task"]["progress"] == 100
+    assert done.json()["summary"]["done"] == before["summary"]["done"] + 1
+    assert done.json()["department"]["counts"]["완료"] == before_dept["counts"]["완료"] + 1
+
+    # 다시 대기로 → 진행률 0
+    wait = dept_task_status(session_headers, "content", task["id"], "대기")
+    assert wait.json()["task"]["progress"] == 0
+
+    # /task 로 제목·우선순위·담당·메모 수정
+    edited = dept_task_add(session_headers, department_id="content",
+                           task_id=task["id"], title="수정한 업무",
+                           priority="낮음", owner="muse", note="메모")
+    assert edited.status_code == 200, edited.text
+    updated = edited.json()["task"]
+    assert updated["title"] == "수정한 업무"
+    assert updated["priority"] == "낮음"
+    assert updated["owner"] == "muse"
+    assert updated["note"] == "메모"
+
+    # 저장된 상태가 GET에도 그대로 보인다
+    after = client.get("/api/departments", headers=session_headers).json()
+    dept = next(d for d in after["departments"] if d["id"] == "content")
+    stored = next(t for t in dept["tasks"] if t["id"] == task["id"])
+    assert stored["title"] == "수정한 업무"
+    assert dept["counts"]["total"] == before_dept["counts"]["total"] + 1
+
+
+def test_department_progress_is_task_average(session_headers):
+    # 완료 태스크만 있는 가상 부서 기준 검증: 부서 진행률 = 태스크 진행률 평균
+    data = client.get("/api/departments", headers=session_headers).json()
+    dept = next(d for d in data["departments"] if d["id"] == "research")
+    expected = round(sum(t["progress"] for t in dept["tasks"]) / len(dept["tasks"]))
+    assert dept["progress"] == expected
+    # 완료 태스크는 항상 100, 대기 태스크는 항상 0
+    for t in dept["tasks"]:
+        if t["status"] == "완료":
+            assert t["progress"] == 100
+        if t["status"] == "대기":
+            assert t["progress"] == 0
+
+
+def test_department_task_validation(session_headers):
+    assert dept_task_add(session_headers, department_id="unknown").status_code == 404
+    assert dept_task_add(session_headers, title="   ").status_code == 422
+    assert dept_task_add(session_headers, title="x", status="아무거나").status_code == 422
+    assert dept_task_add(session_headers, title="x", owner="nobody").status_code == 422
+    assert dept_task_add(session_headers, title="x", progress=120).status_code == 422
+    assert dept_task_add(session_headers, task_id="missing", title="x").status_code == 404
+    assert dept_task_status(session_headers, "content", "missing", "완료").status_code == 404
+    assert dept_task_status(session_headers, "unknown", "missing", "완료").status_code == 404
+    assert dept_task_status(session_headers, "content", "missing", "bad").status_code == 422
+
+
+def test_department_changes_audited_and_persisted(session_headers):
+    added = dept_task_add(session_headers, department_id="marketing",
+                          title="감사 로그 확인 업무").json()
+    task_id = added["task"]["id"]
+    dept_task_status(session_headers, "marketing", task_id, "진행중")
+    audit = client.get("/api/chat/audit?limit=20", headers=session_headers).json()["audit"]
+    actions = [e["action"] for e in audit]
+    assert "dept_task_add" in actions
+    assert "dept_task_status" in actions
+    last = audit[-1]
+    assert last["actor"] == "boss@example.com"
+    assert last["via"] == "session"
+    assert last["status"] == "진행중"
+    # 파일 저장 폴백에서도 같은 state에 남아 새 FileStore로 다시 읽힌다
+    reloaded = main.FileStore(main.store.path)
+    stored = next(d for d in reloaded.state["departments"] if d["id"] == "marketing")
+    assert any(t["id"] == task_id and t["status"] == "진행중" for t in stored["tasks"])
+
+
+def test_department_agent_key_can_update_task():
+    data = client.get("/api/departments", headers=API).json()
+    dept = next(d for d in data["departments"] if d["id"] == "planning")
+    task = dept["tasks"][0]
+    resp = dept_task_status(API, "planning", task["id"], "완료")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["task"]["status"] == "완료"
+    audit = main.store.state["audit"][-1]
+    assert audit["action"] == "dept_task_status"
+    assert audit["via"] == "shared_key"
+
+
+def test_department_seed_migrates_legacy_state():
+    # departments가 없던 기존 저장 데이터에도 시드가 자동으로 채워진다(원본 items 보존)
+    legacy = {"items": [{"id": "old", "source": "web", "message": "옛 대화"}],
+              "meetings": {}}
+    main._ensure_state(legacy)
+    assert [d["id"] for d in legacy["departments"]] == [
+        "planning", "research", "marketing", "content"]
+    assert legacy["items"][0]["message"] == "옛 대화"
+    # 기존 departments는 덮어쓰지 않는다
+    legacy["departments"][0]["tasks"].append({"id": "keep", "title": "유지"})
+    main._ensure_state(legacy)
+    assert any(t.get("id") == "keep" for t in legacy["departments"][0]["tasks"])
