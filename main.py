@@ -1,7 +1,7 @@
 """AI 비서실 릴레이 서버.
 
-대표님(web)과 비서 5인 체제(pickle=윙, muse=똑똑이(뮤즈1), click=플랜비(피클2), butjjang=똑순이(뮤즈2), bird=버드)이
-한 방에서 대화하는 중계 서버. 추후 연결 예정 3인(gemini=제미나이, gpt=지피티, codex=코덱스)은
+대표님(web)과 비서 4인 체제(pickle=윙, muse=똑똑이(뮤즈1), click=플랜비(피클2), butjjang=똑순이(뮤즈2))이
+한 방에서 대화하는 중계 서버. 추후 연결 4인(bird=버드, gemini=제미나이, gpt=지피티, codex=코덱스)은
 정식 슬롯(개별 키·멘션·참가 선택 가능)이되 기본 참가에는 넣지 않는다. 과거 슬롯(rok, claude)은
 기존 저장 데이터·옛 메시지 표시 호환용으로만 남겨 두고 기본 참가·UI 노출에서 제외한다.
 회의 방식은 자유 토론(free, 기본)과 순서제(round)를 지원한다.
@@ -49,10 +49,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, model_validator
 
-# 현재 가동 중인 5인(기본 참가·UI 노출 순서).
-CORE_AGENTS = ("pickle", "muse", "click", "butjjang", "bird")
-# 추후 연결 예정 3인: 정식 슬롯(개별 키·멘션·참가 선택 가능)이지만 기본 참가는 아니다.
-STANDBY_AGENTS = ("gemini", "gpt", "codex")
+# 현재 가동 중인 4인(기본 참가·UI 노출 순서).
+CORE_AGENTS = ("pickle", "muse", "click", "butjjang")
+# 추후 연결 4인(버드 포함): 정식 슬롯(개별 키·멘션·참가 선택 가능)이지만 기본 참가는 아니다.
+STANDBY_AGENTS = ("bird", "gemini", "gpt", "codex")
 # 과거 슬롯: 기존 저장 데이터·옛 메시지 표시 호환용으로만 유지한다(기본 참가·UI 비노출).
 LEGACY_AGENTS = ("rok", "claude")
 AGENTS = CORE_AGENTS + STANDBY_AGENTS + LEGACY_AGENTS
@@ -62,7 +62,7 @@ NAMES = {
     "web": "대표님",
     "pickle": "윙", "muse": "똑똑이(뮤즈1)", "click": "플랜비(피클2)",
     "butjjang": "똑순이(뮤즈2)", "bird": "버드",
-    # 추후 연결 예정 3인
+    # 추후 연결 4인(버드는 위 표시명 그대로)
     "gemini": "제미나이", "gpt": "지피티", "codex": "코덱스",
     # 구 슬롯 표시명(과거 기록 렌더링 호환)
     "rok": "록비서", "claude": "클로드",
@@ -693,7 +693,7 @@ class SendIn(BaseModel):
     message: str = Field(default="", max_length=8000)
     attachments: list[str] = Field(default_factory=list,
                                    max_length=MAX_ATTACHMENTS_PER_MESSAGE)
-    # 기본 참가: 현재 5인 체제. 구 슬롯은 호환을 위해 지정은 가능하다.
+    # 기본 참가: 현재 4인 체제. 추후 연결 4인·구 슬롯은 지정은 가능하다.
     participants: list[AgentId] = Field(
         default_factory=lambda: list(CORE_AGENTS), min_length=1
     )
@@ -1009,13 +1009,15 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.20-security.2"
+APP_VERSION = "2026.12.20-core4.1"
 
 
 @app.get("/healthz")
 def healthz():
     keys = agent_keys()
     return {"ok": True, "storage": store.backend, "version": APP_VERSION,
+            "core_agents": list(CORE_AGENTS),
+            "standby_agents": list(STANDBY_AGENTS),
             "session_secret": session_secret_source(),
             "agent_keys_configured": sorted(keys.keys()),
             "shared_key_fallback": shared_key_enabled(keys)}

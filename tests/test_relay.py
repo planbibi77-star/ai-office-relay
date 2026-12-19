@@ -1171,39 +1171,47 @@ def test_audit_requires_login():
     assert client.get("/api/chat/audit").status_code == 401
 
 
-# ---------------------------------------------------------------- 슬롯·표시명 정리 (5인)
+# ---------------------------------------------------------------- 슬롯·표시명 정리 (4인 체제 + 추후 연결 4인)
 
-def test_default_participants_are_core_five(session_headers):
+def test_default_participants_are_core_four(session_headers):
     result = send(session_headers, message="기본 참가 확인")
     assert result["delivered_to"] == list(main.CORE_AGENTS)
-    assert set(result["delivered_to"]) == {"pickle", "muse", "click", "butjjang", "bird"}
-    # rok·claude(구 슬롯)와 gemini·gpt·codex(추후 연결 3인)는 기본 참가가 아니다
-    for slot in ("rok", "claude", "gemini", "gpt", "codex"):
+    assert set(result["delivered_to"]) == {"pickle", "muse", "click", "butjjang"}
+    # rok·claude(구 슬롯)와 bird·gemini·gpt·codex(추후 연결 4인)는 기본 참가가 아니다
+    for slot in ("rok", "claude", "bird", "gemini", "gpt", "codex"):
         assert slot not in result["delivered_to"]
 
 
-def test_standby_three_are_formal_slots_not_default():
-    # 추후 연결 3인은 정식 슬롯으로 AGENTS에 들어 있고, 기본 참가(CORE)는 아니다
-    assert main.STANDBY_AGENTS == ("gemini", "gpt", "codex")
+def test_standby_four_are_formal_slots_not_default():
+    # 추후 연결 4인(버드 포함)은 정식 슬롯으로 AGENTS에 들어 있고, 기본 참가(CORE)는 아니다
+    assert main.STANDBY_AGENTS == ("bird", "gemini", "gpt", "codex")
+    assert main.CORE_AGENTS == ("pickle", "muse", "click", "butjjang")
     for slot in main.STANDBY_AGENTS:
         assert slot in main.AGENTS
         assert slot not in main.CORE_AGENTS
     # 구 슬롯은 호환용으로만 남는다
     assert main.LEGACY_AGENTS == ("rok", "claude")
+    # /healthz에도 기본 4인·추후 연결 4인이 드러난다
+    health = client.get("/healthz").json()
+    assert health["core_agents"] == ["pickle", "muse", "click", "butjjang"]
+    assert health["standby_agents"] == ["bird", "gemini", "gpt", "codex"]
 
 
-def test_display_names_and_mentions_for_core_five():
+def test_display_names_and_mentions_for_core_four():
     # 사용자 지시: 붓짱이 뮤즈(뮤즈1), 똑순이는 뮤즈2, 플랜비는 피클2로 병기
     assert main.NAMES["pickle"] == "윙"
     assert main.NAMES["muse"] == "똑똑이(뮤즈1)"
     assert main.NAMES["click"] == "플랜비(피클2)"
     assert main.NAMES["butjjang"] == "똑순이(뮤즈2)"
     assert main.NAMES["bird"] == "버드"
-    # 추후 연결 3인 표시명
+    # 추후 연결 4인(버드 포함) 표시명
     assert main.NAMES["gemini"] == "제미나이"
     assert main.NAMES["gpt"] == "지피티"
     assert main.NAMES["codex"] == "코덱스"
-    assert main.find_mentions("@윙 @똑똑이 @플랜비 @똑순이 @버드 회의 시작") == list(main.CORE_AGENTS)
+    assert main.find_mentions("@윙 @똑똑이 @플랜비 @똑순이 회의 시작") == list(main.CORE_AGENTS)
+    # 버드는 추후 연결 슬롯으로 내려갔어도 표시명·멘션은 그대로 잡힌다
+    assert main.find_mentions("@버드 @bird") == ["bird"]
+    assert "bird" in main.STANDBY_AGENTS and "bird" not in main.CORE_AGENTS
     # 병기 이름·옛 호칭·옛 슬롯도 각 주인에게만 잡힌다
     legacy = set(main.find_mentions("@뮤즈 @피클 @클릭 @붓짱 @록비서"))
     assert {"muse", "pickle", "click", "butjjang", "rok"} <= legacy
@@ -1240,15 +1248,18 @@ def test_display_name_rendered_with_aliases_in_feed(session_headers):
     assert names["butjjang"] == "똑순이(뮤즈2)"
 
 
-def test_standby_three_mentions_and_delivery(session_headers):
+def test_standby_four_mentions_and_delivery(session_headers):
+    assert main.find_mentions("@버드 @제미나이 @지피티 @코덱스 의견") == ["bird", "gemini", "gpt", "codex"]
     assert main.find_mentions("@제미나이 @지피티 @코덱스 의견") == ["gemini", "gpt", "codex"]
     assert main.find_mentions("@gemini @gpt @codex") == ["gemini", "gpt", "codex"]
     assert main.find_mentions("@챗지피티") == ["gpt"]
     result = send(session_headers,
                   message="@코덱스 코드 리뷰 부탁",
                   participants=list(main.STANDBY_AGENTS), mode="free")
-    assert result["delivered_to"] == ["gemini", "gpt", "codex"]
+    assert result["delivered_to"] == ["bird", "gemini", "gpt", "codex"]
     assert result["mentioned"] == ["codex"]
+    # 버드도 추후 연결 슬롯으로서 똑같이 pending을 받는다
+    assert len(pending("bird")) == 1
     # 지목받은 코덱스가 답하고 feed에 표시명 '코덱스'로 보인다
     item = pending("codex")[0]
     assert item["mentioned"] == ["codex"]
